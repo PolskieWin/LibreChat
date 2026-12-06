@@ -1,0 +1,28 @@
+# Build & IDE outputs
+target/
+.gradle/
+.kotlin/
+build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+.idea/
+*.iml
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+
+# Machine-local paths
+local.properties
+.cargo/config.toml
+
+# OS / Editor backups
+.DS_Store
+Thumbs.db
+*.bak
+*.swp
+*~
+**/*.rs.bk

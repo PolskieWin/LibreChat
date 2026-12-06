@@ -1,0 +1,44 @@
+[package]
+name = "librechat-core"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-bloat P2P encrypted core engine for LibreChat"
+
+[dependencies]
+# P2P QUIC transport with NAT hole-punching and relay fallback
+iroh = { version = "1.6.0", default-features = false, features = ["tls-ring", "portmapper"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "io-util", "fs", "macros"] }
+bytes = "1"
+
+# Zero-copy serialization & JSON bridge for JNI
+rkyv = { version = "0.8", features = ["bytecheck"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Cryptography (Ed25519 identity, X25519 ECDH, ChaCha20-Poly1305 AEAD, BLAKE3 hashing/KDF)
+ed25519-dalek = { version = "3.0.0", features = ["rand_core", "zeroize"] }
+x25519-dalek = { version = "3.0.0", features = ["static_secrets", "zeroize"] }
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
+blake3 = "1.8"
+getrandom = "0.4"
+zeroize = { version = "1.8", features = ["derive"] }
+hex = "0.4"
+base64 = "0.22"
+bip39 = { version = "3.0.0", features = ["zeroize"] }
+
+# Offline-first embedded SQLite
+rusqlite = { version = "0.35.0", features = ["bundled"] }
+
+# Errors & concurrency
+thiserror = "2"
+parking_lot = "0.12"
+uuid = { version = "1", features = ["v4"] }
+
+# Low-latency Android audio + Opus voice codec (enabled on Android target)
+[target.'cfg(target_os = "android")'.dependencies]
+oboe = "0.6.1"
+opusic-sys = { version = "0.7.9", features = ["bundled"] }
+
+[dev-dependencies]
+tempfile = "3"

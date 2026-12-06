@@ -1,0 +1,14 @@
+[workspace]
+members = [
+    "librechat-core",
+    "librechat-jni",
+]
+resolver = "2"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 8
+panic = "abort"
+strip = true
+

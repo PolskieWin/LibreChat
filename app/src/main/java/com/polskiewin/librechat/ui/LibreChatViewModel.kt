@@ -1,0 +1,841 @@
+package com.polskiewin.librechat.ui
+
+import android.app.Application
+import android.content.Intent
+import android.net.Uri
+import android.util.Base64
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.polskiewin.librechat.call.CallMediaService
+import com.polskiewin.librechat.call.ScreenShareDecoder
+import com.polskiewin.librechat.model.AuthBootState
+import com.polskiewin.librechat.model.BlockedPeerRecord
+import com.polskiewin.librechat.model.CallStateSnapshot
+import com.polskiewin.librechat.model.ConversationSummary
+import com.polskiewin.librechat.model.CoreEvent
+import com.polskiewin.librechat.model.LocalProfile
+import com.polskiewin.librechat.model.MessageRecord
+import com.polskiewin.librechat.model.PeerRecord
+import com.polskiewin.librechat.model.SignupResult
+import com.polskiewin.librechat.model.TransferSpeedState
+import com.polskiewin.librechat.nativebridge.LibreChatNative
+import com.polskiewin.librechat.nativebridge.NativeEventListener
+import com.polskiewin.librechat.util.MediaIntentHelper
+import com.polskiewin.librechat.util.StagedLocalFile
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.nio.ByteBuffer
+
+@Serializable
+private data class NativeResponseEnvelope<T>(
+    val ok: Boolean,
+    val data: T? = null,
+    val error: String? = null,
+)
+
+data class LibreChatUiState(
+    val bootLoaded: Boolean = false,
+    val hasIdentity: Boolean = false,
+    val isUnlocked: Boolean = false,
+    val localProfile: LocalProfile? = null,
+    val endpointTicket: String = "",
+    val peers: List<PeerRecord> = emptyList(),
+    val blockedPeers: List<BlockedPeerRecord> = emptyList(),
+    val conversations: List<ConversationSummary> = emptyList(),
+    val activeConversationId: String? = null,
+    val messages: List<MessageRecord> = emptyList(),
+    val replyingTo: MessageRecord? = null,
+    val stagedUpload: StagedLocalFile? = null,
+    val transferSpeeds: Map<String, TransferSpeedState> = emptyMap(),
+    val typingPeers: Map<String, Set<String>> = emptyMap(),
+    val callState: CallStateSnapshot = CallStateSnapshot(),
+    val signupResult: SignupResult? = null,
+    val exportedBackup: String? = null,
+    val busyMessage: String? = null,
+    val errorBanner: String? = null,
+    val statusBanner: String? = null,
+)
+
+class LibreChatViewModel(application: Application) : AndroidViewModel(application), NativeEventListener {
+    private val json = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+        coerceInputValues = true
+    }
+
+    private val _ui = MutableStateFlow(LibreChatUiState())
+    val ui: StateFlow<LibreChatUiState> = _ui.asStateFlow()
+
+    val screenShareDecoder = ScreenShareDecoder()
+
+    private val typingExpiryJobs = mutableMapOf<String, Job>()
+    private val transferSamples = mutableMapOf<String, Pair<Long, Long>>() // transferId -> (bytes, timestampMs)
+    private var lastTypingSentMs = 0L
+
+    init {
+        initializeEngine()
+    }
+
+    private fun initializeEngine() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val dataDir = File(getApplication<Application>().filesDir, "librechat_core").apply { mkdirs() }
+            val initRaw = runCatching { LibreChatNative.initCore(dataDir.absolutePath, this@LibreChatViewModel) }
+                .getOrElse { err ->
+                    _ui.update { it.copy(bootLoaded = true, errorBanner = "Native core load failed: ${err.message}") }
+                    return@launch
+                }
+            val bootRaw = LibreChatNative.getBootState()
+            val bootRes = decodeResponse<AuthBootState>(bootRaw)
+            if (bootRes.ok && bootRes.data != null) {
+                val boot = bootRes.data
+                _ui.update {
+                    it.copy(
+                        bootLoaded = true,
+                        hasIdentity = boot.hasIdentity,
+                        localProfile = boot.profile,
+                        endpointTicket = boot.endpointTicket,
+                    )
+                }
+            } else {
+                _ui.update {
+                    it.copy(
+                        bootLoaded = true,
+                        errorBanner = bootRes.error ?: decodeError(initRaw) ?: "Failed to read boot state"
+                    )
+                }
+            }
+        }
+    }
+
+    fun signUp(
+        username: String,
+        displayName: String,
+        passphrase: String,
+        pronouns: String,
+        bio: String,
+    ) {
+        viewModelScope.launch {
+            _ui.update { it.copy(busyMessage = "Generating Ed25519 / X25519 keys...", errorBanner = null) }
+            val res = withContext(Dispatchers.IO) {
+                decodeResponse<SignupResult>(
+                    LibreChatNative.signUp(
+                        username.trim(),
+                        displayName.trim(),
+                        passphrase,
+                        pronouns.trim(),
+                        bio.trim()
+                    )
+                )
+            }
+            if (res.ok && res.data != null) {
+                val data = res.data
+                _ui.update {
+                    it.copy(
+                        busyMessage = null,
+                        hasIdentity = true,
+                        isUnlocked = true,
+                        localProfile = data.profile,
+                        endpointTicket = data.endpointTicket,
+                        signupResult = data,
+                        statusBanner = "Sovereign identity created. Back up your 24-word phrase."
+                    )
+                }
+                refreshLists()
+            } else {
+                _ui.update { it.copy(busyMessage = null, errorBanner = res.error ?: "Sign up failed") }
+            }
+        }
+    }
+
+    fun dismissSignupResult() {
+        _ui.update { it.copy(signupResult = null) }
+    }
+
+    fun loginWithPassphrase(passphrase: String) {
+        viewModelScope.launch {
+            _ui.update { it.copy(busyMessage = "Unlocking sovereign keystore...", errorBanner = null) }
+            val res = withContext(Dispatchers.IO) {
+                decodeResponse<AuthBootState>(LibreChatNative.loginUnlock(passphrase))
+            }
+            if (res.ok && res.data != null) {
+                val data = res.data
+                _ui.update {
+                    it.copy(
+                        busyMessage = null,
+                        hasIdentity = true,
+                        isUnlocked = true,
+                        localProfile = data.profile,
+                        endpointTicket = data.endpointTicket,
+                    )
+                }
+                refreshLists()
+                withContext(Dispatchers.IO) { LibreChatNative.resumeIncompleteTransfers() }
+            } else {
+                _ui.update { it.copy(busyMessage = null, errorBanner = res.error ?: "Unlock failed") }
+            }
+        }
+    }
+
+    fun unlockAfterBiometric(fallbackPassphrase: String) {
+        if (fallbackPassphrase.isNotBlank()) {
+            loginWithPassphrase(fallbackPassphrase)
+        }
+    }
+
+    fun importRecoveryPhrase(
+        phrase: String,
+        username: String,
+        displayName: String,
+        newPassphrase: String,
+    ) {
+        viewModelScope.launch {
+            _ui.update { it.copy(busyMessage = "Deriving keys from 24-word phrase...", errorBanner = null) }
+            val res = withContext(Dispatchers.IO) {
+                decodeResponse<AuthBootState>(
+                    LibreChatNative.importRecoveryPhrase(
+                        phrase.trim(),
+                        username.trim(),
+                        displayName.trim(),
+                        newPassphrase
+                    )
+                )
+            }
+            if (res.ok && res.data != null) {
+                val data = res.data
+                _ui.update {
+                    it.copy(
+                        busyMessage = null,
+                        hasIdentity = true,
+                        isUnlocked = true,
+                        localProfile = data.profile,
+                        endpointTicket = data.endpointTicket,
+                        statusBanner = "Identity restored from recovery phrase."
+                    )
+                }
+                refreshLists()
+            } else {
+                _ui.update { it.copy(busyMessage = null, errorBanner = res.error ?: "Import failed") }
+            }
+        }
+    }
+
+    fun importArmoredBackup(
+        armored: String,
+        backupPassphrase: String,
+        localPassphrase: String,
+        username: String,
+        displayName: String,
+    ) {
+        viewModelScope.launch {
+            _ui.update { it.copy(busyMessage = "Decrypting LCKEY1 backup...", errorBanner = null) }
+            val res = withContext(Dispatchers.IO) {
+                decodeResponse<AuthBootState>(
+                    LibreChatNative.importArmoredBackup(
+                        armored.trim(),
+                        backupPassphrase,
+                        localPassphrase,
+                        username.trim(),
+                        displayName.trim()
+                    )
+                )
+            }
+            if (res.ok && res.data != null) {
+                val data = res.data
+                _ui.update {
+                    it.copy(
+                        busyMessage = null,
+                        hasIdentity = true,
+                        isUnlocked = true,
+                        localProfile = data.profile,
+                        endpointTicket = data.endpointTicket,
+                        statusBanner = "Backup imported and QUIC node online."
+                    )
+                }
+                refreshLists()
+            } else {
+                _ui.update { it.copy(busyMessage = null, errorBanner = res.error ?: "Backup import failed") }
+            }
+        }
+    }
+
+    fun exportBackup(passphrase: String) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                decodeResponse<SignupResult>(LibreChatNative.exportBackup(passphrase))
+            }
+            if (res.ok && res.data != null) {
+                _ui.update {
+                    it.copy(
+                        exportedBackup = "Recovery Phrase:\n${res.data.recoveryPhrase}\n\nEncrypted Seed Backup:\n${res.data.armoredBackup}",
+                        statusBanner = "Backup generated. Store it offline."
+                    )
+                }
+            } else {
+                _ui.update { it.copy(errorBanner = res.error ?: "Backup export failed") }
+            }
+        }
+    }
+
+    fun clearExportedBackup() {
+        _ui.update { it.copy(exportedBackup = null) }
+    }
+
+    fun updateProfile(
+        displayName: String,
+        pronouns: String,
+        bio: String,
+        avatarUri: Uri?,
+        bannerUri: Uri?,
+    ) {
+        viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            val current = _ui.value.localProfile
+            val avatarPath = if (avatarUri != null) {
+                withContext(Dispatchers.IO) { MediaIntentHelper.stageUriToCache(ctx, avatarUri, "avatars")?.path }
+                    ?: current?.avatarPath.orEmpty()
+            } else {
+                current?.avatarPath.orEmpty()
+            }
+            val bannerPath = if (bannerUri != null) {
+                withContext(Dispatchers.IO) { MediaIntentHelper.stageUriToCache(ctx, bannerUri, "banners")?.path }
+                    ?: current?.bannerPath.orEmpty()
+            } else {
+                current?.bannerPath.orEmpty()
+            }
+
+            val res = withContext(Dispatchers.IO) {
+                decodeResponse<LocalProfile>(
+                    LibreChatNative.updateProfile(
+                        displayName.trim(),
+                        pronouns.trim(),
+                        bio.trim(),
+                        avatarPath,
+                        bannerPath
+                    )
+                )
+            }
+            if (res.ok && res.data != null) {
+                _ui.update {
+                    it.copy(
+                        localProfile = res.data,
+                        statusBanner = "Profile updated & broadcast to peers."
+                    )
+                }
+            } else {
+                _ui.update { it.copy(errorBanner = res.error ?: "Profile update failed") }
+            }
+        }
+    }
+
+    fun connectPeerTicket(ticket: String) {
+        viewModelScope.launch {
+            _ui.update { it.copy(busyMessage = "Hole-punching QUIC peer...", errorBanner = null) }
+            val res = withContext(Dispatchers.IO) {
+                decodeResponse<PeerRecord>(LibreChatNative.connectPeerTicket(ticket.trim()))
+            }
+            if (res.ok && res.data != null) {
+                val peer = res.data
+                val dmRes = withContext(Dispatchers.IO) {
+                    decodeResponse<ConversationSummary>(LibreChatNative.openOrCreateDm(peer.nodeId))
+                }
+                refreshLists()
+                if (dmRes.ok && dmRes.data != null) {
+                    openConversation(dmRes.data.id)
+                }
+                _ui.update { it.copy(busyMessage = null, statusBanner = "Connected E2EE session with ${peer.displayName}") }
+            } else {
+                _ui.update { it.copy(busyMessage = null, errorBanner = res.error ?: "Peer connection failed") }
+            }
+        }
+    }
+
+    fun openDmWithPeer(peerNodeId: String) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                decodeResponse<ConversationSummary>(LibreChatNative.openOrCreateDm(peerNodeId))
+            }
+            if (res.ok && res.data != null) {
+                refreshLists()
+                openConversation(res.data.id)
+            } else {
+                _ui.update { it.copy(errorBanner = res.error ?: "Failed to open DM") }
+            }
+        }
+    }
+
+    fun createGroup(title: String, topic: String, memberNodeIds: List<String>) {
+        viewModelScope.launch {
+            val idsJson = json.encodeToString(memberNodeIds)
+            val res = withContext(Dispatchers.IO) {
+                decodeResponse<ConversationSummary>(
+                    LibreChatNative.createGroup(title.trim(), topic.trim(), idsJson)
+                )
+            }
+            if (res.ok && res.data != null) {
+                refreshLists()
+                openConversation(res.data.id)
+                _ui.update { it.copy(statusBanner = "Encrypted group \"${res.data.title}\" created") }
+            } else {
+                _ui.update { it.copy(errorBanner = res.error ?: "Group creation failed") }
+            }
+        }
+    }
+
+    fun joinGroupByInvite(inviteCode: String) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                decodeResponse<ConversationSummary>(LibreChatNative.joinGroupByInvite(inviteCode.trim()))
+            }
+            if (res.ok && res.data != null) {
+                refreshLists()
+                openConversation(res.data.id)
+                _ui.update { it.copy(statusBanner = "Joined group ${res.data.title}") }
+            } else {
+                _ui.update { it.copy(errorBanner = res.error ?: "Invalid group invite code") }
+            }
+        }
+    }
+
+    fun openConversation(conversationId: String?) {
+        _ui.update { it.copy(activeConversationId = conversationId, replyingTo = null) }
+        if (conversationId != null) {
+            refreshMessages(conversationId)
+            viewModelScope.launch(Dispatchers.IO) {
+                LibreChatNative.markConversationRead(conversationId)
+                refreshLists()
+            }
+        }
+    }
+
+    fun setReplyingTo(msg: MessageRecord?) {
+        _ui.update { it.copy(replyingTo = msg) }
+    }
+
+    fun sendMessage(conversationId: String, text: String) {
+        val body = text.trim()
+        if (body.isEmpty()) return
+        val replyId = _ui.value.replyingTo?.id
+        _ui.update { it.copy(replyingTo = null) }
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                decodeResponse<MessageRecord>(LibreChatNative.sendMessage(conversationId, body, replyId))
+            }
+            if (res.ok) {
+                refreshMessages(conversationId)
+                refreshLists()
+            } else {
+                _ui.update { it.copy(errorBanner = res.error ?: "Message delivery failed") }
+            }
+        }
+    }
+
+    fun onComposerTyping(conversationId: String, isTyping: Boolean) {
+        val now = System.currentTimeMillis()
+        if (isTyping && now - lastTypingSentMs < 1500L) return
+        lastTypingSentMs = now
+        viewModelScope.launch(Dispatchers.IO) {
+            LibreChatNative.sendTyping(conversationId, isTyping)
+        }
+    }
+
+    fun toggleReaction(conversationId: String, messageId: String, emoji: String) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                LibreChatNative.toggleReaction(conversationId, messageId, emoji)
+            }
+            refreshMessages(conversationId)
+        }
+    }
+
+    fun stageUploadFile(uri: Uri) {
+        viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            val staged = withContext(Dispatchers.IO) { MediaIntentHelper.stageUriToCache(ctx, uri, "outgoing") }
+            if (staged == null) {
+                _ui.update { it.copy(errorBanner = "Unable to inspect selected file") }
+            } else {
+                _ui.update { it.copy(stagedUpload = staged) }
+            }
+        }
+    }
+
+    fun cancelStagedUpload() {
+        val staged = _ui.value.stagedUpload
+        _ui.update { it.copy(stagedUpload = null) }
+        if (staged != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { File(staged.path).delete() }
+            }
+        }
+    }
+
+    fun confirmSendStagedFile(conversationId: String, caption: String) {
+        val staged = _ui.value.stagedUpload ?: return
+        _ui.update { it.copy(stagedUpload = null) }
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                decodeResponse<MessageRecord>(
+                    LibreChatNative.sendFile(
+                        conversationId,
+                        staged.path,
+                        staged.fileName,
+                        staged.mimeType,
+                        caption.trim()
+                    )
+                )
+            }
+            if (res.ok) {
+                refreshMessages(conversationId)
+                refreshLists()
+            } else {
+                _ui.update { it.copy(errorBanner = res.error ?: "File transfer failed") }
+            }
+        }
+    }
+
+    fun sendPickedFile(conversationId: String, uri: Uri, caption: String) {
+        viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            val staged = withContext(Dispatchers.IO) { MediaIntentHelper.stageUriToCache(ctx, uri, "outgoing") }
+            if (staged == null) {
+                _ui.update { it.copy(errorBanner = "Unable to read selected file") }
+                return@launch
+            }
+            val res = withContext(Dispatchers.IO) {
+                decodeResponse<MessageRecord>(
+                    LibreChatNative.sendFile(
+                        conversationId,
+                        staged.path,
+                        staged.fileName,
+                        staged.mimeType,
+                        caption.trim()
+                    )
+                )
+            }
+            if (res.ok) {
+                refreshMessages(conversationId)
+                refreshLists()
+            } else {
+                _ui.update { it.copy(errorBanner = res.error ?: "File transfer failed") }
+            }
+        }
+    }
+
+    fun setPresenceStatus(status: String, customStatus: String) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                decodeResponse<LocalProfile>(
+                    LibreChatNative.setPresenceStatus(status.trim(), customStatus.trim())
+                )
+            }
+            if (res.ok && res.data != null) {
+                _ui.update {
+                    it.copy(
+                        localProfile = res.data,
+                        statusBanner = "Presence set to ${res.data.presenceStatus}"
+                    )
+                }
+            } else {
+                _ui.update { it.copy(errorBanner = res.error ?: "Failed to update presence") }
+            }
+        }
+    }
+
+    fun deleteOwnMessage(conversationId: String, messageId: String, deleteAttachment: Boolean) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                decodeResponse<Boolean>(
+                    LibreChatNative.deleteOwnMessage(conversationId, messageId, deleteAttachment)
+                )
+            }
+            if (res.ok) {
+                refreshMessages(conversationId)
+                refreshLists()
+                _ui.update { it.copy(statusBanner = "Message deleted for you & peers") }
+            } else {
+                _ui.update { it.copy(errorBanner = res.error ?: "Cannot delete message") }
+            }
+        }
+    }
+
+    fun blockPeer(peerNodeId: String, reason: String = "") {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                decodeResponse<Boolean>(LibreChatNative.blockPeer(peerNodeId, reason))
+            }
+            if (res.ok) {
+                refreshLists()
+                _ui.value.activeConversationId?.let { refreshMessages(it) }
+                _ui.update { it.copy(statusBanner = "User blocked and dropped from mesh") }
+            } else {
+                _ui.update { it.copy(errorBanner = res.error ?: "Block failed") }
+            }
+        }
+    }
+
+    fun unblockPeer(peerNodeId: String) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                decodeResponse<Boolean>(LibreChatNative.unblockPeer(peerNodeId))
+            }
+            if (res.ok) {
+                refreshLists()
+                _ui.value.activeConversationId?.let { refreshMessages(it) }
+                _ui.update { it.copy(statusBanner = "User unblocked") }
+            } else {
+                _ui.update { it.copy(errorBanner = res.error ?: "Unblock failed") }
+            }
+        }
+    }
+
+    fun startVoiceCall(conversationId: String, title: String) {
+        viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            val svcIntent = Intent(ctx, CallMediaService::class.java).apply {
+                action = CallMediaService.ACTION_START_CALL
+                putExtra(CallMediaService.EXTRA_CONVERSATION_ID, conversationId)
+                putExtra(CallMediaService.EXTRA_TITLE, title)
+            }
+            ctx.startForegroundService(svcIntent)
+            val res = withContext(Dispatchers.IO) {
+                decodeResponse<CallStateSnapshot>(LibreChatNative.startVoiceCall(conversationId))
+            }
+            if (res.ok && res.data != null) {
+                _ui.update { it.copy(callState = res.data) }
+            } else {
+                _ui.update { it.copy(errorBanner = res.error ?: "Failed to start voice call") }
+            }
+        }
+    }
+
+    fun toggleMute() {
+        val current = _ui.value.callState
+        if (!current.active) return
+        val nextMuted = !current.muted
+        val nextDeafened = if (!nextMuted) false else current.deafened
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                decodeResponse<CallStateSnapshot>(LibreChatNative.setCallMuteDeafen(nextMuted, nextDeafened))
+            }
+            if (res.ok && res.data != null) {
+                _ui.update { it.copy(callState = res.data) }
+            }
+        }
+    }
+
+    fun toggleDeafen() {
+        val current = _ui.value.callState
+        if (!current.active) return
+        val nextDeafened = !current.deafened
+        val nextMuted = if (nextDeafened) true else current.muted
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                decodeResponse<CallStateSnapshot>(LibreChatNative.setCallMuteDeafen(nextMuted, nextDeafened))
+            }
+            if (res.ok && res.data != null) {
+                _ui.update { it.copy(callState = res.data) }
+            }
+        }
+    }
+
+    fun onMediaProjectionResult(conversationId: String, resultCode: Int, data: Intent?) {
+        val ctx = getApplication<Application>()
+        val svcIntent = Intent(ctx, CallMediaService::class.java).apply {
+            action = CallMediaService.ACTION_START_SCREEN_SHARE
+            putExtra(CallMediaService.EXTRA_CONVERSATION_ID, conversationId)
+            putExtra(CallMediaService.EXTRA_RESULT_CODE, resultCode)
+            putExtra(CallMediaService.EXTRA_RESULT_DATA, data)
+        }
+        ctx.startForegroundService(svcIntent)
+    }
+
+    fun stopScreenShare() {
+        val ctx = getApplication<Application>()
+        val svcIntent = Intent(ctx, CallMediaService::class.java).apply {
+            action = CallMediaService.ACTION_STOP_SCREEN_SHARE
+        }
+        ctx.startService(svcIntent)
+    }
+
+    fun endVoiceCall() {
+        viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            ctx.startService(Intent(ctx, CallMediaService::class.java).apply {
+                action = CallMediaService.ACTION_STOP_ALL
+            })
+            val res = withContext(Dispatchers.IO) {
+                decodeResponse<CallStateSnapshot>(LibreChatNative.endVoiceCall())
+            }
+            screenShareDecoder.stop()
+            _ui.update { it.copy(callState = res.data ?: CallStateSnapshot()) }
+        }
+    }
+
+    fun refreshLists() {
+        viewModelScope.launch {
+            val (peersRes, blockedRes, convRes, ticketRaw) = withContext(Dispatchers.IO) {
+                listOf(
+                    decodeResponse<List<PeerRecord>>(LibreChatNative.listPeers()),
+                    decodeResponse<List<BlockedPeerRecord>>(LibreChatNative.listBlockedPeers()),
+                    decodeResponse<List<ConversationSummary>>(LibreChatNative.listConversations()),
+                    LibreChatNative.getMyEndpointTicket()
+                )
+            }
+            @Suppress("UNCHECKED_CAST")
+            val typedPeers = peersRes as NativeResponseEnvelope<List<PeerRecord>>
+            @Suppress("UNCHECKED_CAST")
+            val typedBlocked = blockedRes as NativeResponseEnvelope<List<BlockedPeerRecord>>
+            @Suppress("UNCHECKED_CAST")
+            val typedConvs = convRes as NativeResponseEnvelope<List<ConversationSummary>>
+            val ticketRes = decodeResponse<String>(ticketRaw as String)
+            _ui.update { state ->
+                state.copy(
+                    peers = typedPeers.data ?: state.peers,
+                    blockedPeers = typedBlocked.data ?: state.blockedPeers,
+                    conversations = typedConvs.data ?: state.conversations,
+                    endpointTicket = ticketRes.data ?: state.endpointTicket
+                )
+            }
+        }
+    }
+
+    fun refreshMessages(conversationId: String) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                decodeResponse<List<MessageRecord>>(LibreChatNative.listMessages(conversationId, 200))
+            }
+            if (res.ok && res.data != null) {
+                _ui.update { state ->
+                    if (state.activeConversationId == conversationId) {
+                        state.copy(messages = res.data)
+                    } else {
+                        state
+                    }
+                }
+            }
+        }
+    }
+
+    fun clearBanners() {
+        _ui.update { it.copy(errorBanner = null, statusBanner = null) }
+    }
+
+    override fun onCoreEvent(eventJson: String) {
+        val ev = runCatching { json.decodeFromString<CoreEvent>(eventJson) }.getOrNull() ?: return
+        viewModelScope.launch(Dispatchers.Main.immediate) {
+            when (ev.type) {
+                "message_received", "message_updated", "reaction_updated", "read_receipt" -> {
+                    refreshLists()
+                    if (_ui.value.activeConversationId == ev.conversationId) {
+                        refreshMessages(ev.conversationId)
+                        if (ev.type == "message_received") {
+                            withContext(Dispatchers.IO) {
+                                LibreChatNative.markConversationRead(ev.conversationId)
+                            }
+                        }
+                    }
+                }
+                "peer_updated" -> refreshLists()
+                "typing" -> {
+                    val key = "${ev.conversationId}:${ev.senderNodeId}"
+                    typingExpiryJobs.remove(key)?.cancel()
+                    _ui.update { state ->
+                        val nextMap = state.typingPeers.toMutableMap()
+                        val set = nextMap[ev.conversationId].orEmpty().toMutableSet()
+                        if (ev.isTyping) set.add(ev.senderNodeId) else set.remove(ev.senderNodeId)
+                        if (set.isEmpty()) nextMap.remove(ev.conversationId) else nextMap[ev.conversationId] = set
+                        state.copy(typingPeers = nextMap)
+                    }
+                    if (ev.isTyping) {
+                        typingExpiryJobs[key] = viewModelScope.launch {
+                            delay(3500L)
+                            _ui.update { state ->
+                                val nextMap = state.typingPeers.toMutableMap()
+                                val set = nextMap[ev.conversationId].orEmpty().toMutableSet()
+                                set.remove(ev.senderNodeId)
+                                if (set.isEmpty()) nextMap.remove(ev.conversationId) else nextMap[ev.conversationId] = set
+                                state.copy(typingPeers = nextMap)
+                            }
+                        }
+                    }
+                }
+                "transfer_progress" -> {
+                    val now = System.currentTimeMillis()
+                    val prev = transferSamples[ev.transferId]
+                    val speed = if (prev != null && now > prev.second && ev.bytesTransferred > prev.first) {
+                        val dtSec = (now - prev.second) / 1000.0
+                        (ev.bytesTransferred - prev.first) / dtSec
+                    } else {
+                        _ui.value.transferSpeeds[ev.transferId]?.speedBytesPerSec ?: 0.0
+                    }
+                    transferSamples[ev.transferId] = ev.bytesTransferred to now
+                    _ui.update { state ->
+                        val nextSpeeds = state.transferSpeeds.toMutableMap()
+                        if (ev.status == "completed") {
+                            nextSpeeds.remove(ev.transferId)
+                        } else {
+                            nextSpeeds[ev.transferId] = TransferSpeedState(
+                                bytesTransferred = ev.bytesTransferred,
+                                totalBytes = ev.totalBytes,
+                                speedBytesPerSec = speed
+                            )
+                        }
+                        state.copy(transferSpeeds = nextSpeeds)
+                    }
+                    if (_ui.value.activeConversationId == ev.conversationId) {
+                        refreshMessages(ev.conversationId)
+                    }
+                }
+                "call_state" -> {
+                    if (ev.callState != null) {
+                        _ui.update { it.copy(callState = ev.callState) }
+                    }
+                }
+                "screen_frame" -> {
+                    if (ev.nalB64.isNotBlank()) {
+                        val bytes = Base64.decode(ev.nalB64, Base64.DEFAULT)
+                        screenShareDecoder.submitFrame(
+                            codecTag = ev.codec,
+                            width = ev.width,
+                            height = ev.height,
+                            isKeyframe = ev.isKeyframe,
+                            ptsUs = ev.timestampUs,
+                            bytes = bytes
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onCleared() {
+        screenShareDecoder.stop()
+        runCatching { LibreChatNative.shutdownCore() }
+        super.onCleared()
+    }
+
+    private inline fun <reified T> decodeResponse(raw: String): NativeResponseEnvelope<T> {
+        return runCatching {
+            json.decodeFromString<NativeResponseEnvelope<T>>(raw)
+        }.getOrElse { err ->
+            NativeResponseEnvelope(ok = false, error = "Invalid native response: ${err.message}")
+        }
+    }
+
+    private fun decodeError(raw: String): String? {
+        return runCatching {
+            json.decodeFromString<NativeResponseEnvelope<Unit>>(raw).error
+        }.getOrNull()
+    }
+}

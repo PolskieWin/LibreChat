@@ -1,0 +1,289 @@
+package com.polskiewin.librechat
+
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.ContainedLoadingIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.compose.AsyncImage
+import com.polskiewin.librechat.model.PeerRecord
+import com.polskiewin.librechat.ui.LibreChatViewModel
+import com.polskiewin.librechat.ui.screens.ChatConversationScreen
+import com.polskiewin.librechat.ui.screens.HomeScreen
+import com.polskiewin.librechat.ui.screens.OnboardingScreen
+import com.polskiewin.librechat.ui.screens.PeerProfileSheet
+import com.polskiewin.librechat.ui.screens.SettingsScreen
+import com.polskiewin.librechat.ui.screens.VoiceCallOverlay
+import com.polskiewin.librechat.ui.theme.LibreChatTheme
+import com.polskiewin.librechat.ui.theme.LibreThemeManager
+import kotlinx.coroutines.launch
+import java.io.File
+
+class MainActivity : FragmentActivity() {
+    private val viewModel: LibreChatViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
+        super.onCreate(savedInstanceState)
+        LibreThemeManager.init(applicationContext)
+
+        setContent {
+            val activeThemeSpec by LibreThemeManager.themeSpec.collectAsStateWithLifecycle()
+            LibreChatTheme(themeSpec = activeThemeSpec) {
+                val ui by viewModel.ui.collectAsStateWithLifecycle()
+                val snackbarHostState = remember { SnackbarHostState() }
+                val uiScope = rememberCoroutineScope()
+                var showCallStage by remember { mutableStateOf(false) }
+                var showSettings by remember { mutableStateOf(false) }
+                var inspectedPeerInChat by remember { mutableStateOf<PeerRecord?>(null) }
+                var pendingCallConversation by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+                val audioPermissionLauncher = rememberLauncherForActivityResult(
+                    ActivityResultContracts.RequestMultiplePermissions()
+                ) { grants ->
+                    val micGranted = grants[Manifest.permission.RECORD_AUDIO] == true ||
+                        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                    val pending = pendingCallConversation
+                    pendingCallConversation = null
+                    if (micGranted && pending != null) {
+                        viewModel.startVoiceCall(pending.first, pending.second)
+                        showCallStage = true
+                    }
+                }
+
+                val projectionLauncher = rememberLauncherForActivityResult(
+                    ActivityResultContracts.StartActivityForResult()
+                ) { res ->
+                    val convId = ui.callState.conversationId
+                    if (res.resultCode == Activity.RESULT_OK && res.data != null && convId.isNotBlank()) {
+                        viewModel.onMediaProjectionResult(convId, res.resultCode, res.data)
+                    }
+                }
+
+                LaunchedEffect(ui.errorBanner, ui.statusBanner) {
+                    val msg = ui.errorBanner ?: ui.statusBanner
+                    if (!msg.isNullOrBlank()) {
+                        snackbarHostState.showSnackbar(msg)
+                        viewModel.clearBanners()
+                    }
+                }
+
+                LaunchedEffect(ui.callState.active) {
+                    if (!ui.callState.active) showCallStage = false
+                }
+
+                BackHandler(enabled = showCallStage || showSettings || ui.activeConversationId != null) {
+                    when {
+                        showCallStage -> showCallStage = false
+                        showSettings -> showSettings = false
+                        ui.activeConversationId != null -> viewModel.openConversation(null)
+                    }
+                }
+
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = MaterialTheme.colorScheme.background
+                ) {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        val wallpaperPath = activeThemeSpec.wallpaperPath
+                        if (!wallpaperPath.isNullOrBlank()) {
+                            AsyncImage(
+                                model = File(wallpaperPath),
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .alpha(activeThemeSpec.wallpaperAlpha)
+                            )
+                        }
+
+                        when {
+                            !ui.bootLoaded -> {
+                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    ContainedLoadingIndicator(modifier = Modifier.size(48.dp))
+                                }
+                            }
+
+                            !ui.isUnlocked -> {
+                                OnboardingScreen(
+                                    ui = ui,
+                                    onSignUp = viewModel::signUp,
+                                    onLoginUnlock = viewModel::loginWithPassphrase,
+                                    onImportPhrase = viewModel::importRecoveryPhrase,
+                                    onImportBackup = viewModel::importArmoredBackup,
+                                    onDismissSignupVault = viewModel::dismissSignupResult,
+                                    onClearError = viewModel::clearBanners
+                                )
+                            }
+
+                            showCallStage && ui.callState.active -> {
+                                VoiceCallOverlay(
+                                    callState = ui.callState,
+                                    screenShareDecoder = viewModel.screenShareDecoder,
+                                    onToggleMute = viewModel::toggleMute,
+                                    onToggleDeafen = viewModel::toggleDeafen,
+                                    onToggleScreenShare = {
+                                        if (ui.callState.screenSharing) {
+                                            viewModel.stopScreenShare()
+                                        } else {
+                                            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                                            projectionLauncher.launch(mpm.createScreenCaptureIntent())
+                                        }
+                                    },
+                                    onEndCall = {
+                                        viewModel.endVoiceCall()
+                                        showCallStage = false
+                                    },
+                                    onMinimize = { showCallStage = false }
+                                )
+                            }
+
+                            showSettings -> {
+                                SettingsScreen(
+                                    localProfile = ui.localProfile,
+                                    blockedPeers = ui.blockedPeers,
+                                    onUnblockPeer = viewModel::unblockPeer,
+                                    onBack = { showSettings = false },
+                                    onShowMessage = { msg ->
+                                        uiScope.launch { snackbarHostState.showSnackbar(msg) }
+                                    }
+                                )
+                            }
+
+                            else -> {
+                                val activeId = ui.activeConversationId
+                                val activeConv = ui.conversations.find { it.id == activeId }
+
+                                AnimatedContent(targetState = activeConv, label = "rootNav") { conv ->
+                                    if (conv != null) {
+                                        val peer = ui.peers.find { it.nodeId == conv.peerNodeId }
+                                        ChatConversationScreen(
+                                            conversation = conv,
+                                            peer = peer,
+                                            myNodeId = ui.localProfile?.nodeId.orEmpty(),
+                                            messages = ui.messages,
+                                            replyingTo = ui.replyingTo,
+                                            stagedUpload = ui.stagedUpload,
+                                            transferSpeeds = ui.transferSpeeds,
+                                            typingPeerIds = ui.typingPeers[conv.id].orEmpty(),
+                                            callState = ui.callState,
+                                            onBack = { viewModel.openConversation(null) },
+                                            onSendMessage = { body -> viewModel.sendMessage(conv.id, body) },
+                                            onTypingChanged = { typing -> viewModel.onComposerTyping(conv.id, typing) },
+                                            onSetReply = viewModel::setReplyingTo,
+                                            onToggleReaction = { msgId, emoji ->
+                                                viewModel.toggleReaction(conv.id, msgId, emoji)
+                                            },
+                                            onStageUploadFile = viewModel::stageUploadFile,
+                                            onCancelStagedUpload = viewModel::cancelStagedUpload,
+                                            onConfirmSendStagedFile = { caption ->
+                                                viewModel.confirmSendStagedFile(conv.id, caption)
+                                            },
+                                            onDeleteOwnMessage = { msgId, deleteAttachment ->
+                                                viewModel.deleteOwnMessage(conv.id, msgId, deleteAttachment)
+                                            },
+                                            onBlockPeer = { peerId ->
+                                                viewModel.blockPeer(peerId)
+                                            },
+                                            onStartCall = {
+                                                val hasMic = ContextCompat.checkSelfPermission(
+                                                    this@MainActivity,
+                                                    Manifest.permission.RECORD_AUDIO
+                                                ) == PackageManager.PERMISSION_GRANTED
+                                                if (hasMic) {
+                                                    viewModel.startVoiceCall(conv.id, conv.title)
+                                                    showCallStage = true
+                                                } else {
+                                                    pendingCallConversation = conv.id to conv.title
+                                                    val perms = buildList {
+                                                        add(Manifest.permission.RECORD_AUDIO)
+                                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                                            add(Manifest.permission.POST_NOTIFICATIONS)
+                                                        }
+                                                    }.toTypedArray()
+                                                    audioPermissionLauncher.launch(perms)
+                                                }
+                                            },
+                                            onOpenCallStage = { showCallStage = true },
+                                            onInspectPeer = { p -> inspectedPeerInChat = p }
+                                        )
+                                    } else {
+                                        HomeScreen(
+                                            ui = ui,
+                                            onOpenConversation = viewModel::openConversation,
+                                            onOpenDmWithPeer = viewModel::openDmWithPeer,
+                                            onConnectTicket = viewModel::connectPeerTicket,
+                                            onCreateGroup = viewModel::createGroup,
+                                            onJoinGroup = viewModel::joinGroupByInvite,
+                                            onUpdateProfile = viewModel::updateProfile,
+                                            onSavePresence = viewModel::setPresenceStatus,
+                                            onToggleBlockPeer = { peerId, block ->
+                                                if (block) viewModel.blockPeer(peerId) else viewModel.unblockPeer(peerId)
+                                            },
+                                            onExportBackup = viewModel::exportBackup,
+                                            onClearExportedBackup = viewModel::clearExportedBackup,
+                                            onOpenCallStage = { showCallStage = true },
+                                            onOpenSettings = { showSettings = true }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        SnackbarHost(
+                            hostState = snackbarHostState,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 84.dp)
+                        )
+                    }
+                }
+
+                val peerSheet = inspectedPeerInChat
+                if (peerSheet != null) {
+                    PeerProfileSheet(
+                        peer = peerSheet,
+                        onStartDm = { viewModel.openDmWithPeer(peerSheet.nodeId) },
+                        onToggleBlock = { block ->
+                            if (block) viewModel.blockPeer(peerSheet.nodeId)
+                            else viewModel.unblockPeer(peerSheet.nodeId)
+                        },
+                        onDismiss = { inspectedPeerInChat = null }
+                    )
+                }
+            }
+        }
+    }
+}
