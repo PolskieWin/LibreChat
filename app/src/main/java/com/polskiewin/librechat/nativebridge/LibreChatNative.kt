@@ -1,5 +1,6 @@
 package com.polskiewin.librechat.nativebridge
 
+import android.content.Context
 import java.nio.ByteBuffer
 
 object LibreChatNative {
@@ -7,7 +8,7 @@ object LibreChatNative {
         System.loadLibrary("librechat_jni")
     }
 
-    external fun initCore(dataDir: String, listener: NativeEventListener): String
+    external fun initCore(context: Context, dataDir: String, listener: NativeEventListener): String
     external fun getBootState(): String
 
     // Phase 1: Sovereign identity, onboarding, encrypted backup & rich profiles

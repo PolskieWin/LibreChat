@@ -575,7 +575,10 @@ private fun RecoveryVaultDialog(
         icon = { Icon(Icons.Rounded.Key, contentDescription = null) },
         title = { Text("Back Up Your Sovereign Keys") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 Text(
                     text = "Your 24-word recovery phrase is the sole master secret for @${signup.profile.username}. LibreChat never sends keys to any server.",
                     style = MaterialTheme.typography.bodySmall

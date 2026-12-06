@@ -337,4 +337,27 @@ mod tests {
         db.unblock_peer(&bob.node_id_hex()).unwrap();
         assert!(!db.is_peer_blocked(&bob.node_id_hex()).unwrap());
     }
+
+    #[test]
+    fn engine_sign_up_and_unlock_starts_p2p_without_panic() {
+        let dir = tempdir().unwrap();
+        let cb: crate::network::EventCallback = std::sync::Arc::new(|_| {});
+        let engine = crate::engine::LibreChatEngine::initialize(dir.path(), cb.clone()).unwrap();
+        let boot0 = engine.get_boot_state().unwrap();
+        assert!(!boot0.has_identity);
+
+        let su = engine
+            .sign_up("tester", "Tester", "123456", "they/them", "bio")
+            .unwrap();
+        assert!(su.endpoint_ticket.starts_with("LC1:"));
+        engine.shutdown();
+
+        let engine2 = crate::engine::LibreChatEngine::initialize(dir.path(), cb).unwrap();
+        let boot1 = engine2.get_boot_state().unwrap();
+        assert!(boot1.has_identity);
+        let unlocked = engine2.login_unlock("123456").unwrap();
+        assert!(unlocked.has_identity);
+        assert!(unlocked.endpoint_ticket.starts_with("LC1:"));
+        engine2.shutdown();
+    }
 }

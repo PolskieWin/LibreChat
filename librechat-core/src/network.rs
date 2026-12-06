@@ -84,6 +84,7 @@ struct CoreEventDto<'a> {
 
 pub struct P2pNode {
     endpoint: Endpoint,
+    runtime: tokio::runtime::Handle,
     identity: Arc<SovereignIdentity>,
     storage: Storage,
     media_dir: PathBuf,
@@ -122,6 +123,7 @@ impl P2pNode {
 
         let node = Arc::new(Self {
             endpoint,
+            runtime: tokio::runtime::Handle::current(),
             identity,
             storage,
             media_dir,
@@ -185,7 +187,8 @@ impl P2pNode {
             conn.close(0u32.into(), b"shutdown");
         }
         let ep = self.endpoint.clone();
-        tokio::spawn(async move {
+        // Shutdown may run from a synchronous JNI/JVM thread outside Tokio's context.
+        self.runtime.spawn(async move {
             ep.close().await;
         });
     }

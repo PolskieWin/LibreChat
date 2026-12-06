@@ -9,6 +9,6 @@ resolver = "2"
 opt-level = "z"
 lto = "thin"
 codegen-units = 8
-panic = "abort"
+panic = "unwind"
 strip = true
 

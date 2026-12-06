@@ -89,12 +89,14 @@ class LibreChatViewModel(application: Application) : AndroidViewModel(applicatio
 
     private fun initializeEngine() {
         viewModelScope.launch(Dispatchers.IO) {
-            val dataDir = File(getApplication<Application>().filesDir, "librechat_core").apply { mkdirs() }
-            val initRaw = runCatching { LibreChatNative.initCore(dataDir.absolutePath, this@LibreChatViewModel) }
-                .getOrElse { err ->
-                    _ui.update { it.copy(bootLoaded = true, errorBanner = "Native core load failed: ${err.message}") }
-                    return@launch
-                }
+            val app = getApplication<Application>()
+            val dataDir = File(app.filesDir, "librechat_core").apply { mkdirs() }
+            val initRaw = runCatching {
+                LibreChatNative.initCore(app.applicationContext, dataDir.absolutePath, this@LibreChatViewModel)
+            }.getOrElse { err ->
+                _ui.update { it.copy(bootLoaded = true, errorBanner = "Native core load failed: ${err.message}") }
+                return@launch
+            }
             val bootRaw = LibreChatNative.getBootState()
             val bootRes = decodeResponse<AuthBootState>(bootRaw)
             if (bootRes.ok && bootRes.data != null) {

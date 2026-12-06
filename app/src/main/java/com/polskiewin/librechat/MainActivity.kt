@@ -141,7 +141,7 @@ class MainActivity : FragmentActivity() {
                                 }
                             }
 
-                            !ui.isUnlocked -> {
+                            !ui.isUnlocked || ui.signupResult != null -> {
                                 OnboardingScreen(
                                     ui = ui,
                                     onSignUp = viewModel::signUp,

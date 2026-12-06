@@ -1618,6 +1618,7 @@ version = "1.0.0"
 dependencies = [
  "jni 0.21.1",
  "librechat-core",
+ "ndk-context",
  "parking_lot",
  "serde",
  "serde_json",

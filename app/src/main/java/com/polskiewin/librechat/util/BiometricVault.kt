@@ -89,7 +89,11 @@ object BiometricVault {
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
             .build()
 
-        prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
+        runCatching {
+            prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
+        }.onFailure { err ->
+            onError("Biometric prompt failed: ${err.message}")
+        }
     }
 
     fun unlockWithBiometric(
@@ -149,7 +153,11 @@ object BiometricVault {
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
             .build()
 
-        prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
+        runCatching {
+            prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
+        }.onFailure { err ->
+            onError("Biometric unlock prompt failed: ${err.message}")
+        }
     }
 
     private fun getOrCreateKey(): SecretKey {
