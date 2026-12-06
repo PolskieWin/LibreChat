@@ -92,8 +92,13 @@ class MainActivity : FragmentActivity() {
                     }
                 }
 
-                LaunchedEffect(ui.errorBanner, ui.statusBanner) {
-                    val msg = ui.errorBanner ?: ui.statusBanner
+                LaunchedEffect(ui.isUnlocked, ui.errorBanner, ui.statusBanner) {
+                    // OnboardingScreen already shows ui.errorBanner inline; avoid double banner + snackbar popup.
+                    val msg = if (ui.isUnlocked) {
+                        ui.errorBanner ?: ui.statusBanner
+                    } else {
+                        ui.statusBanner
+                    }
                     if (!msg.isNullOrBlank()) {
                         snackbarHostState.showSnackbar(msg)
                         viewModel.clearBanners()

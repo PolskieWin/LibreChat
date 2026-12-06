@@ -163,8 +163,10 @@ fun OnboardingScreen(
                             Column {
                                 Text(
                                     text = "LibreChat",
-                                    style = MaterialTheme.typography.displayMediumEmphasized,
-                                    color = MaterialTheme.colorScheme.onSurface
+                                    style = MaterialTheme.typography.headlineLargeEmphasized,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                                 Text(
                                     text = "Sovereign QUIC P2P · Zero Telemetry",
@@ -282,21 +284,24 @@ fun OnboardingScreen(
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth()
                                 )
-                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
                                     OutlinedTextField(
                                         value = pronouns,
                                         onValueChange = { pronouns = it },
-                                        label = { Text("Pronouns") },
+                                        label = { Text("Pronouns", maxLines = 1) },
                                         singleLine = true,
                                         modifier = Modifier.weight(1f)
                                     )
                                     OutlinedTextField(
                                         value = passphrase,
                                         onValueChange = { passphrase = it },
-                                        label = { Text("Vault PIN / Pass") },
+                                        label = { Text("Vault PIN", maxLines = 1) },
                                         visualTransformation = PasswordVisualTransformation(),
                                         singleLine = true,
-                                        modifier = Modifier.weight(1.2f)
+                                        modifier = Modifier.weight(1f)
                                     )
                                 }
                                 OutlinedTextField(
@@ -430,7 +435,7 @@ fun OnboardingScreen(
                                         shapes = ButtonGroupDefaults.connectedLeadingButtonShapes(),
                                         modifier = Modifier.weight(1f)
                                     ) {
-                                        Text("24-Word Phrase")
+                                        Text("24-Word Phrase", maxLines = 1)
                                     }
                                     ToggleButton(
                                         checked = restoreKind == 1,
@@ -438,7 +443,7 @@ fun OnboardingScreen(
                                         shapes = ButtonGroupDefaults.connectedTrailingButtonShapes(),
                                         modifier = Modifier.weight(1f)
                                     ) {
-                                        Text("LCKEY1 Backup")
+                                        Text("LCKEY1 Backup", maxLines = 1)
                                     }
                                 }
 
@@ -473,18 +478,21 @@ fun OnboardingScreen(
                                     )
                                 }
 
-                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
                                     OutlinedTextField(
                                         value = restoreUsername,
                                         onValueChange = { restoreUsername = it },
-                                        label = { Text("@username") },
+                                        label = { Text("@username", maxLines = 1) },
                                         singleLine = true,
                                         modifier = Modifier.weight(1f)
                                     )
                                     OutlinedTextField(
                                         value = restoreDisplay,
                                         onValueChange = { restoreDisplay = it },
-                                        label = { Text("Display Name") },
+                                        label = { Text("Display Name", maxLines = 1) },
                                         singleLine = true,
                                         modifier = Modifier.weight(1f)
                                     )

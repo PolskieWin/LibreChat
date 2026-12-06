@@ -77,7 +77,7 @@ data class LibreThemeSpec(
     val radiusMediumDp: Float = 22f,
     val radiusLargeDp: Float = 28f,
     val fontScale: Float = 1.0f,
-    val bodyFontFamily: FontFamily = FontFamily.Default,
+    val bodyFontFamily: FontFamily = FontFamily.SansSerif,
     val monoFontFamily: FontFamily = FontFamily.Monospace,
     val wallpaperPath: String? = null,
     val wallpaperAlpha: Float = 0.25f,
@@ -256,7 +256,7 @@ object LibreThemeManager {
             )
 
         val bodyFont = resolveRelativeAsset(themeDir, parsed.bodyFontFile, ALLOWED_FONT_EXTS)
-            ?.let(loadTypeface) ?: FontFamily.Default
+            ?.let(loadTypeface) ?: FontFamily.SansSerif
         val monoFont = resolveRelativeAsset(themeDir, parsed.monoFontFile, ALLOWED_FONT_EXTS)
             ?.let(loadTypeface) ?: FontFamily.Monospace
         val wallpaper = resolveRelativeAsset(themeDir, parsed.wallpaperFile, ALLOWED_IMAGE_EXTS)
