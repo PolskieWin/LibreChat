@@ -172,7 +172,6 @@ class ScreenShareEncoder(
             }
             if (highProfile && mime == MediaFormat.MIMETYPE_VIDEO_AVC) {
                 setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
-                setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel41)
             }
         }
     }

@@ -20,6 +20,7 @@ pub enum WireFrame {
     ScreenFrame(ScreenSharePacket),
     DeleteMessage(SignedDeleteMessage),
     CallStateSync(CallStatePacket),
+    FriendAction(SignedFriendAction),
 }
 
 /// Signed sovereign profile metadata exchanged directly between peers.
@@ -143,6 +144,19 @@ pub struct CallStatePacket {
     pub deafened: bool,
     pub screen_sharing: bool,
     pub updated_at_ms: i64,
+}
+
+/// Signed sovereign friend request / accept / decline / remove control packet.
+#[derive(Archive, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct SignedFriendAction {
+    pub sender_node_id: [u8; 32],
+    pub sender_x25519_pub: [u8; 32],
+    pub sender_username: String,
+    pub sender_display_name: String,
+    pub target_node_id: [u8; 32],
+    pub action: String,
+    pub sent_at_ms: i64,
+    pub signature: [u8; 64],
 }
 
 /// Unpersisted real-time QUIC datagram (typing pulse, presence heartbeat, Opus voice, call state sync).

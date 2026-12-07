@@ -44,6 +44,12 @@ pub struct PeerRecord {
     pub relay_url: String,
     pub is_online: bool,
     pub is_blocked: bool,
+    #[serde(default = "default_friend_status")]
+    pub friend_status: String,
+}
+
+fn default_friend_status() -> String {
+    "none".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,7 +203,8 @@ impl Storage {
                 joined_at_ms INTEGER NOT NULL DEFAULT 0,
                 last_seen_ms INTEGER NOT NULL DEFAULT 0,
                 relay_url TEXT NOT NULL DEFAULT '',
-                is_trusted INTEGER NOT NULL DEFAULT 1
+                is_trusted INTEGER NOT NULL DEFAULT 1,
+                friend_status TEXT NOT NULL DEFAULT 'none'
             );
 
             CREATE TABLE IF NOT EXISTS blocked_peers (
@@ -314,6 +321,7 @@ impl Storage {
             "ALTER TABLE peers ADD COLUMN member_number INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE peers ADD COLUMN presence_status TEXT NOT NULL DEFAULT 'offline'",
             "ALTER TABLE peers ADD COLUMN custom_status TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE peers ADD COLUMN friend_status TEXT NOT NULL DEFAULT 'none'",
         ] {
             let _ = conn.execute(ddl, []);
         }
@@ -533,13 +541,18 @@ impl Storage {
         };
 
         let conn = self.conn.lock();
+        let norm_friend = if peer.friend_status.is_empty() {
+            "none"
+        } else {
+            peer.friend_status.as_str()
+        };
         conn.execute(
             "
             INSERT INTO peers (
                 node_id, x25519_pub, member_number, username, display_name, pronouns, bio,
                 presence_status, custom_status, avatar_path, banner_path,
-                joined_at_ms, last_seen_ms, relay_url, is_trusted
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 1)
+                joined_at_ms, last_seen_ms, relay_url, is_trusted, friend_status
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 1, ?15)
             ON CONFLICT(node_id) DO UPDATE SET
                 x25519_pub = CASE WHEN excluded.x25519_pub != '' THEN excluded.x25519_pub ELSE peers.x25519_pub END,
                 member_number = CASE WHEN peers.member_number > 0 THEN peers.member_number ELSE excluded.member_number END,
@@ -553,7 +566,8 @@ impl Storage {
                 banner_path = CASE WHEN excluded.banner_path != '' THEN excluded.banner_path ELSE peers.banner_path END,
                 joined_at_ms = CASE WHEN excluded.joined_at_ms > 0 THEN excluded.joined_at_ms ELSE peers.joined_at_ms END,
                 last_seen_ms = excluded.last_seen_ms,
-                relay_url = CASE WHEN excluded.relay_url != '' THEN excluded.relay_url ELSE peers.relay_url END
+                relay_url = CASE WHEN excluded.relay_url != '' THEN excluded.relay_url ELSE peers.relay_url END,
+                friend_status = CASE WHEN peers.friend_status = 'none' AND excluded.friend_status != 'none' THEN excluded.friend_status ELSE peers.friend_status END
             ",
             params![
                 peer.node_id,
@@ -570,9 +584,31 @@ impl Storage {
                 peer.joined_at_ms,
                 peer.last_seen_ms,
                 peer.relay_url,
+                norm_friend,
             ],
         )?;
         Ok(())
+    }
+
+    pub fn update_peer_friend_status(&self, node_id: &str, friend_status: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE peers SET friend_status = ?2 WHERE node_id = ?1",
+            params![node_id, friend_status],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_peer_friend_status(&self, node_id: &str) -> Result<String> {
+        let conn = self.conn.lock();
+        let st: Option<String> = conn
+            .query_row(
+                "SELECT friend_status FROM peers WHERE node_id = ?1",
+                params![node_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(st.unwrap_or_else(|| "none".to_string()))
     }
 
     pub fn update_peer_presence(
@@ -603,7 +639,8 @@ impl Storage {
             SELECT p.node_id, p.x25519_pub, p.member_number, p.username, p.display_name,
                    p.pronouns, p.bio, p.presence_status, p.custom_status, p.avatar_path,
                    p.banner_path, p.joined_at_ms, p.last_seen_ms, p.relay_url,
-                   EXISTS(SELECT 1 FROM blocked_peers bp WHERE bp.node_id = p.node_id) AS is_blocked
+                   EXISTS(SELECT 1 FROM blocked_peers bp WHERE bp.node_id = p.node_id) AS is_blocked,
+                   p.friend_status
             FROM peers p WHERE p.node_id = ?1
             ",
             params![node_id],
@@ -626,6 +663,7 @@ impl Storage {
                     relay_url: r.get(13)?,
                     is_online: status != "offline",
                     is_blocked: r.get::<_, i64>(14)? > 0,
+                    friend_status: r.get(15)?,
                 })
             },
         )
@@ -640,9 +678,15 @@ impl Storage {
             SELECT p.node_id, p.x25519_pub, p.member_number, p.username, p.display_name,
                    p.pronouns, p.bio, p.presence_status, p.custom_status, p.avatar_path,
                    p.banner_path, p.joined_at_ms, p.last_seen_ms, p.relay_url,
-                   EXISTS(SELECT 1 FROM blocked_peers bp WHERE bp.node_id = p.node_id) AS is_blocked
+                   EXISTS(SELECT 1 FROM blocked_peers bp WHERE bp.node_id = p.node_id) AS is_blocked,
+                   p.friend_status
             FROM peers p
-            ORDER BY p.last_seen_ms DESC, p.display_name ASC
+            ORDER BY CASE p.friend_status
+                WHEN 'incoming_pending' THEN 0
+                WHEN 'friends' THEN 1
+                WHEN 'outgoing_pending' THEN 2
+                ELSE 3
+            END, p.last_seen_ms DESC, p.display_name ASC
             ",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -664,6 +708,7 @@ impl Storage {
                 relay_url: r.get(13)?,
                 is_online: status != "offline",
                 is_blocked: r.get::<_, i64>(14)? > 0,
+                friend_status: r.get(15)?,
             })
         })?;
         let mut peers = Vec::new();

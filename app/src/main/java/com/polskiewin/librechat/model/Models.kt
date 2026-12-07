@@ -38,6 +38,7 @@ data class PeerRecord(
     @SerialName("relay_url") val relayUrl: String = "",
     @SerialName("is_online") val isOnline: Boolean = false,
     @SerialName("is_blocked") val isBlocked: Boolean = false,
+    @SerialName("friend_status") val friendStatus: String = "none",
 )
 
 @Serializable

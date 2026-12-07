@@ -401,6 +401,92 @@ impl LibreChatEngine {
         self.storage.list_blocked_peers()
     }
 
+    pub fn send_friend_request(&self, peer_node_id: &str) -> Result<PeerRecord> {
+        self.dispatch_friend_action(peer_node_id, "request")
+    }
+
+    pub fn respond_friend_request(&self, peer_node_id: &str, accept: bool) -> Result<PeerRecord> {
+        self.dispatch_friend_action(peer_node_id, if accept { "accept" } else { "decline" })
+    }
+
+    pub fn remove_friend(&self, peer_node_id: &str) -> Result<PeerRecord> {
+        self.dispatch_friend_action(peer_node_id, "remove")
+    }
+
+    fn dispatch_friend_action(&self, peer_node_id: &str, action: &str) -> Result<PeerRecord> {
+        let id = self.require_identity()?;
+        let p2p = self.require_p2p()?;
+        let target_id = peer_node_id.trim();
+        if target_id == id.node_id_hex() {
+            return Err(LibreChatError::InvalidInput("cannot friend yourself".into()));
+        }
+        let peer = self
+            .storage
+            .get_peer(target_id)?
+            .ok_or_else(|| LibreChatError::NotFound("peer not found — pair ticket first".into()))?;
+        let target_arr = hex_to_array32(target_id)?;
+        let my_profile = self
+            .storage
+            .get_local_profile()?
+            .ok_or_else(|| LibreChatError::NotFound("local profile missing".into()))?;
+
+        let next_local_status = match action {
+            "request" => {
+                if peer.friend_status == "incoming_pending" || peer.friend_status == "friends" {
+                    "friends"
+                } else {
+                    "outgoing_pending"
+                }
+            }
+            "accept" => "friends",
+            "decline" | "remove" => "none",
+            other => {
+                return Err(LibreChatError::InvalidInput(format!(
+                    "unsupported friend action: {other}"
+                )));
+            }
+        };
+        let wire_action = if action == "request" && next_local_status == "friends" {
+            "accept"
+        } else {
+            action
+        };
+
+        let ts = now_ms();
+        self.storage
+            .update_peer_friend_status(target_id, next_local_status)?;
+
+        let signed = id.sign_friend_action(
+            my_profile.username,
+            my_profile.display_name,
+            target_arr,
+            wire_action.to_string(),
+            ts,
+        );
+        let frame = WireFrame::FriendAction(signed);
+        let encoded = encode_wire_frame(&frame)?;
+        let msg_key = format!("friend:{target_id}");
+        let p2p_clone = Arc::clone(&p2p);
+        let storage_clone = self.storage.clone();
+        let target_owned = target_id.to_string();
+        self.runtime.spawn(async move {
+            if p2p_clone.send_wire_to_peer(&target_owned, &frame).await.is_err() {
+                let _ = storage_clone.queue_outbound_frame(
+                    &target_owned,
+                    &msg_key,
+                    "",
+                    false,
+                    &encoded,
+                    ts,
+                );
+            }
+        });
+
+        self.storage
+            .get_peer(target_id)?
+            .ok_or_else(|| LibreChatError::NotFound("peer missing after update".into()))
+    }
+
     pub fn get_my_endpoint_ticket(&self) -> Result<String> {
         let Some(p2p) = self.p2p.read().clone() else {
             return Ok(String::new());
@@ -664,7 +750,7 @@ impl LibreChatEngine {
                 let p2p_clone = Arc::clone(&p2p);
                 let dg = dgram.clone();
                 self.runtime.spawn(async move {
-                    let _ = p2p_clone.send_datagram_to_peer(&m, &dg).await;
+                    let _ = p2p_clone.send_typing_to_peer(&m, &dg).await;
                 });
             }
         }
@@ -933,14 +1019,26 @@ impl LibreChatEngine {
         nal_bytes: Vec<u8>,
     ) -> Result<()> {
         let p2p = self.require_p2p()?;
-        let conv = conversation_id.to_string();
-        let c = codec.to_string();
-        self.runtime.spawn(async move {
-            let _ = p2p
-                .send_screen_frame(&conv, c, width, height, is_keyframe, timestamp_us, nal_bytes)
-                .await;
-        });
-        Ok(())
+        if is_keyframe {
+            let conv = conversation_id.to_string();
+            let c = codec.to_string();
+            self.runtime.spawn(async move {
+                let _ = p2p
+                    .send_screen_frame(&conv, c, width, height, true, timestamp_us, nal_bytes)
+                    .await;
+            });
+            Ok(())
+        } else {
+            p2p.enqueue_screen_frame_sync(
+                conversation_id,
+                codec.to_string(),
+                width,
+                height,
+                false,
+                timestamp_us,
+                nal_bytes,
+            )
+        }
     }
 
     pub fn decline_incoming_call(&self) -> CallStateSnapshot {

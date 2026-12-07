@@ -272,6 +272,9 @@ class MainActivity : FragmentActivity() {
                                             onOpenConversation = viewModel::openConversation,
                                             onOpenDmWithPeer = viewModel::openDmWithPeer,
                                             onConnectTicket = viewModel::connectPeerTicket,
+                                            onSendFriendRequest = viewModel::sendFriendRequest,
+                                            onRespondFriendRequest = viewModel::respondFriendRequest,
+                                            onRemoveFriend = viewModel::removeFriend,
                                             onCreateGroup = viewModel::createGroup,
                                             onJoinGroup = viewModel::joinGroupByInvite,
                                             onUpdateProfile = viewModel::updateProfile,
@@ -358,10 +361,15 @@ class MainActivity : FragmentActivity() {
                     }
                 }
 
-                val peerSheet = inspectedPeerInChat
+                val peerSheet = inspectedPeerInChat?.let { target ->
+                    ui.peers.find { it.nodeId == target.nodeId } ?: target
+                }
                 if (peerSheet != null) {
                     PeerProfileSheet(
                         peer = peerSheet,
+                        onSendFriendRequest = { viewModel.sendFriendRequest(peerSheet.nodeId) },
+                        onRespondFriendRequest = { accept -> viewModel.respondFriendRequest(peerSheet.nodeId, accept) },
+                        onRemoveFriend = { viewModel.removeFriend(peerSheet.nodeId) },
                         onStartDm = { viewModel.openDmWithPeer(peerSheet.nodeId) },
                         onToggleBlock = { block ->
                             if (block) viewModel.blockPeer(peerSheet.nodeId)

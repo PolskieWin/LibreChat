@@ -7,6 +7,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -230,21 +231,23 @@ fun SettingsScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Button(
                             onClick = { exportTemplateLauncher.launch("theme_template.json") },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(Icons.Rounded.SaveAlt, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Export Template", maxLines = 1)
+                            Text("Export JSON", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         FilledTonalButton(
                             onClick = {
                                 loadThemeLauncher.launch(arrayOf("application/json", "text/*", "*/*"))
                             },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(Icons.Rounded.FileOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Load theme.json", maxLines = 1)
+                            Text("Load theme.json", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
 
@@ -257,22 +260,24 @@ fun SettingsScreen(
                                     onShowMessage(LibreThemeManager.lastError.value ?: "No active custom theme to reload")
                                 }
                             },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Reload Active JSON", maxLines = 1)
+                            Text("Reload JSON", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         OutlinedButton(
                             onClick = {
                                 LibreThemeManager.resetToDefault(context)
                                 onShowMessage("Reset to built-in Material 3 Expressive theme")
                             },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(Icons.Rounded.RestartAlt, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Reset to Default", maxLines = 1)
+                            Text("Reset Theme", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
 
@@ -307,7 +312,7 @@ fun SettingsScreen(
                         Text("LibreCord / LibreChat Engine", style = MaterialTheme.typography.titleMediumEmphasized)
                     }
                     Text(
-                        text = "Transport: iroh QUIC P2P (polskiewin/librechat/1) · SQLite WAL · Opus/Oboe 48kHz · MediaProjection H.264/VP8",
+                        text = "Transport: iroh QUIC P2P (polskiewin/librechat/1) · SQLite WAL · Opus 48kHz VoIP + AEC · MediaProjection H.264/VP8",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

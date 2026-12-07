@@ -4,6 +4,12 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.StartOffset
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -21,6 +27,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -28,6 +35,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -201,7 +209,11 @@ fun ChatConversationScreen(
                 },
                 subtitle = {
                     val subtitleText = when {
-                        typingPeerIds.isNotEmpty() -> "typing via QUIC datagrams..."
+                        typingPeerIds.isNotEmpty() -> {
+                            val who = peer?.displayName?.takeIf { conversation.kind == "dm" }
+                                ?: if (typingPeerIds.size == 1) "Peer" else "${typingPeerIds.size} people"
+                            "$who is typing..."
+                        }
                         conversation.kind == "group" -> "${conversation.member_count_label()} · E2EE Fan-Out"
                         peer?.isBlocked == true -> "Blocked user"
                         peer != null -> buildString {
@@ -268,6 +280,12 @@ fun ChatConversationScreen(
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                AnimatedVisibility(visible = typingPeerIds.isNotEmpty()) {
+                    val who = peer?.displayName?.takeIf { conversation.kind == "dm" }
+                        ?: if (typingPeerIds.size == 1) "Peer" else "${typingPeerIds.size} people"
+                    TypingIndicatorBar(label = "$who is typing...")
+                }
+
                 // Upload Size Preview Card (exact byte size from ContentResolver OpenableColumns.SIZE)
                 AnimatedVisibility(visible = stagedUpload != null) {
                     if (stagedUpload != null) {
@@ -460,19 +478,9 @@ fun ChatConversationScreen(
             }
 
             if (typingPeerIds.isNotEmpty()) {
-                item(key = "typing_pulse") {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.padding(start = 8.dp, top = 4.dp)
-                    ) {
-                        LoadingIndicator(modifier = Modifier.size(24.dp))
-                        Text(
-                            text = "Peer is typing...",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                // Bottom spacer ensures scrolling clears the last bubble cleanly while typing bar shows in bottomBar.
+                item(key = "typing_spacer") {
+                    Spacer(Modifier.size(4.dp))
                 }
             }
         }
@@ -603,6 +611,50 @@ fun ChatConversationScreen(
 
 private fun ConversationSummary.member_count_label(): String =
     if (memberCount == 1L) "1 member" else "$memberCount members"
+
+@Composable
+private fun TypingIndicatorBar(label: String) {
+    val transition = rememberInfiniteTransition(label = "typingDots")
+    val dotOffsets = List(3) { idx ->
+        transition.animateFloat(
+            initialValue = 0f,
+            targetValue = -4f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 420),
+                repeatMode = RepeatMode.Reverse,
+                initialStartOffset = StartOffset(idx * 130)
+            ),
+            label = "dot$idx"
+        )
+    }
+    Surface(
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                dotOffsets.forEach { offsetState ->
+                    Box(
+                        modifier = Modifier
+                            .offset(y = offsetState.value.dp)
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(LibreChatPalette.OnlineMint)
+                    )
+                }
+            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = LibreChatPalette.OnlineMint
+            )
+        }
+    }
+}
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable

@@ -26,10 +26,14 @@ import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.ChatBubble
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.PersonAdd
+import androidx.compose.material.icons.rounded.PersonRemove
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Save
@@ -218,7 +222,7 @@ fun ProfileScreen(
             }
         }
 
-        Spacer(Modifier.height(34.dp))
+        Spacer(Modifier.height(44.dp))
 
         Column(
             modifier = Modifier.padding(horizontal = 20.dp),
@@ -306,32 +310,36 @@ fun ProfileScreen(
                         )
                     }
 
-                    val options = listOf(
-                        "online" to "Online",
-                        "idle" to "Idle",
-                        "dnd" to "DND",
-                        "offline" to "Invis"
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween)
-                    ) {
-                        options.forEachIndexed { idx, (key, label) ->
-                            val shapes = when (idx) {
-                                0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
-                                options.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
-                                else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
-                            }
-                            ToggleButton(
-                                checked = presenceStatus == key,
-                                onCheckedChange = {
-                                    presenceStatus = key
-                                    onSavePresence(key, customStatus)
-                                },
-                                shapes = shapes,
-                                modifier = Modifier.weight(1f)
+                    val row1 = listOf("online" to "Online", "idle" to "Idle")
+                    val row2 = listOf("dnd" to "Do Not Disturb", "offline" to "Invisible")
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(row1, row2).forEach { pair ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text(label, maxLines = 1)
+                                pair.forEachIndexed { idx, (key, label) ->
+                                    val shapes = if (idx == 0) {
+                                        ButtonGroupDefaults.connectedLeadingButtonShapes()
+                                    } else {
+                                        ButtonGroupDefaults.connectedTrailingButtonShapes()
+                                    }
+                                    ToggleButton(
+                                        checked = presenceStatus == key,
+                                        onCheckedChange = {
+                                            presenceStatus = key
+                                            onSavePresence(key, customStatus)
+                                        },
+                                        shapes = shapes,
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -343,12 +351,19 @@ fun ProfileScreen(
                         OutlinedTextField(
                             value = customStatus,
                             onValueChange = { customStatus = it },
-                            label = { Text("Custom status (e.g. Playing GD)") },
+                            label = { Text("Custom status", maxLines = 1) },
+                            placeholder = {
+                                Text(
+                                    text = "e.g. Playing GD",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
                             singleLine = true,
                             modifier = Modifier.weight(1f)
                         )
                         FilledTonalButton(onClick = { onSavePresence(presenceStatus, customStatus) }) {
-                            Text("Set")
+                            Text("Set", maxLines = 1)
                         }
                     }
                 }
@@ -624,6 +639,9 @@ fun ProfileScreen(
 @Composable
 fun PeerProfileSheet(
     peer: PeerRecord,
+    onSendFriendRequest: () -> Unit = {},
+    onRespondFriendRequest: (accept: Boolean) -> Unit = {},
+    onRemoveFriend: () -> Unit = {},
     onStartDm: () -> Unit,
     onToggleBlock: (block: Boolean) -> Unit,
     onDismiss: () -> Unit,
@@ -718,6 +736,92 @@ fun PeerProfileSheet(
                         onClick = {},
                         label = { Text(if (peer.isOnline) "QUIC Direct/Relay" else "Offline") }
                     )
+                    if (peer.friendStatus == "friends") {
+                        AssistChip(
+                            onClick = {},
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Rounded.Check,
+                                    contentDescription = null,
+                                    tint = LibreChatPalette.OnlineMint,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            label = { Text("Friend") }
+                        )
+                    }
+                }
+
+                if (!peer.isBlocked) {
+                    when (peer.friendStatus) {
+                        "incoming_pending" -> {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = {
+                                        onRespondFriendRequest(true)
+                                        onDismiss()
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = LibreChatPalette.OnlineMint),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Rounded.Check, contentDescription = null, tint = Color(0xFF032117))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Accept Friend", color = Color(0xFF032117), maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        onRespondFriendRequest(false)
+                                        onDismiss()
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Rounded.Close, contentDescription = null)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Decline", maxLines = 1)
+                                }
+                            }
+                        }
+
+                        "outgoing_pending" -> {
+                            OutlinedButton(
+                                onClick = {
+                                    onRemoveFriend()
+                                    onDismiss()
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Friend Request Pending (Cancel)")
+                            }
+                        }
+
+                        "friends" -> {
+                            OutlinedButton(
+                                onClick = {
+                                    onRemoveFriend()
+                                    onDismiss()
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(Icons.Rounded.PersonRemove, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text("Remove Friend")
+                            }
+                        }
+
+                        else -> {
+                            FilledTonalButton(
+                                onClick = {
+                                    onSendFriendRequest()
+                                    onDismiss()
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(Icons.Rounded.PersonAdd, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text("Add Friend")
+                            }
+                        }
+                    }
                 }
 
                 Text(

@@ -106,6 +106,9 @@ object LibreChatNative {
     external fun blockPeer(peerNodeId: String, reason: String): String
     external fun unblockPeer(peerNodeId: String): String
     external fun listBlockedPeers(): String
+    external fun sendFriendRequest(peerNodeId: String): String
+    external fun respondFriendRequest(peerNodeId: String, accept: Boolean): String
+    external fun removeFriend(peerNodeId: String): String
 
     external fun shutdownCore()
 }

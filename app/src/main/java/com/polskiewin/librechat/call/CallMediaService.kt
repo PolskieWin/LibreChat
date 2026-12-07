@@ -87,22 +87,23 @@ class CallMediaService : Service() {
                         val dm = resources.displayMetrics
                         val dispW = dm.widthPixels.coerceAtLeast(320)
                         val dispH = dm.heightPixels.coerceAtLeast(320)
-                        val shortCap = minOf(minOf(dispW, dispH), 1080)
+                        val shortCap = minOf(minOf(dispW, dispH), 960)
                         val (targetW, targetH) = if (dispW <= dispH) {
                             val w = (shortCap - (shortCap % 16)).coerceAtLeast(320)
-                            val rawH = ((w.toLong() * dispH) / dispW).toInt().coerceAtMost(2400)
+                            val rawH = ((w.toLong() * dispH) / dispW).toInt().coerceAtMost(2160)
                             val h = (rawH - (rawH % 16)).coerceAtLeast(320)
                             w to h
                         } else {
                             val h = (shortCap - (shortCap % 16)).coerceAtLeast(320)
-                            val rawW = ((h.toLong() * dispW) / dispH).toInt().coerceAtMost(2400)
+                            val rawW = ((h.toLong() * dispW) / dispH).toInt().coerceAtMost(2160)
                             val w = (rawW - (rawW % 16)).coerceAtLeast(320)
                             w to h
                         }
                         val targetBitrate = ((targetW.toLong() * targetH * 22L) / 10L)
-                            .coerceIn(2_500_000L, 6_000_000L)
+                            .coerceIn(2_500_000L, 5_500_000L)
                             .toInt()
                         val conv = activeConversationId
+                        LibreChatNative.setScreenSharingState(true)
                         encoder = ScreenShareEncoder(
                             rawWidth = targetW,
                             rawHeight = targetH,
@@ -126,7 +127,6 @@ class CallMediaService : Service() {
                             }
                         ).also {
                             it.start(projection, serviceScope)
-                            LibreChatNative.setScreenSharingState(true)
                         }
                     }
                 }
@@ -169,12 +169,14 @@ class CallMediaService : Service() {
                     am.requestAudioFocus(req)
                 }
                 am.mode = AudioManager.MODE_IN_COMMUNICATION
+                runCatching { am.isMicrophoneMute = false }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    var routed = false
                     if (speakerOn) {
                         val speaker = am.availableCommunicationDevices
                             .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
                         if (speaker != null) {
-                            am.setCommunicationDevice(speaker)
+                            routed = am.setCommunicationDevice(speaker)
                         }
                     } else {
                         val earpiece = am.availableCommunicationDevices
@@ -185,10 +187,15 @@ class CallMediaService : Service() {
                                     it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
                             }
                         if (earpiece != null) {
-                            am.setCommunicationDevice(earpiece)
+                            routed = am.setCommunicationDevice(earpiece)
                         } else {
                             am.clearCommunicationDevice()
+                            routed = true
                         }
+                    }
+                    if (!routed) {
+                        @Suppress("DEPRECATION")
+                        am.isSpeakerphoneOn = speakerOn
                     }
                 } else {
                     @Suppress("DEPRECATION")

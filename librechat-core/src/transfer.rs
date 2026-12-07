@@ -7,8 +7,8 @@ use crate::error::{LibreChatError, Result};
 use crate::storage::{FileTransferRecord, Storage};
 use crate::wire::{FileChunkRequest, FileChunkResponse};
 
-/// 256 KiB chunk size for BLAKE3-verified resumable streaming over QUIC streams.
-pub const DEFAULT_CHUNK_SIZE: u32 = 256 * 1024;
+/// 512 KiB chunk size for high-throughput BLAKE3-verified streaming over pipelined QUIC streams.
+pub const DEFAULT_CHUNK_SIZE: u32 = 512 * 1024;
 
 /// Prepare an outgoing file transfer: computes whole-file BLAKE3 root hash,
 /// builds full chunk bitmap, and stores metadata in SQLite.
@@ -218,10 +218,11 @@ pub fn apply_incoming_chunk(storage: &Storage, resp: &FileChunkResponse) -> Resu
         .read(true)
         .write(true)
         .open(&part_path)?;
-    file.set_len(ft.total_bytes)?;
+    if file.metadata()?.len() != ft.total_bytes {
+        file.set_len(ft.total_bytes)?;
+    }
     file.seek(SeekFrom::Start(offset))?;
     file.write_all(&resp.data)?;
-    file.flush()?;
     drop(file);
 
     if !is_chunk_set(&ft.bitmap_blob, resp.chunk_index) {

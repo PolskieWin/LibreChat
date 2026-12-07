@@ -267,6 +267,7 @@ mod tests {
             relay_url: String::new(),
             is_online: true,
             is_blocked: false,
+            friend_status: "none".to_string(),
         })
         .unwrap();
         let bob_stored = db.get_peer(&bob.node_id_hex()).unwrap().unwrap();
@@ -471,6 +472,78 @@ mod tests {
             updated_at_ms: 9999,
         });
         assert_eq!(decode_wire_frame(&encode_wire_frame(&cs_wire).unwrap()).unwrap(), cs_wire);
+
+        // SignedFriendAction + friend_status storage transitions + aligned ScreenShare frame decode
+        let bob = SovereignIdentity::generate().unwrap();
+        let friend_pkt = bob.sign_friend_action(
+            "bob".into(),
+            "Bob".into(),
+            [1u8; 32],
+            "request".into(),
+            123456,
+        );
+        crate::crypto::verify_friend_action(&friend_pkt).unwrap();
+        let fa_bytes = encode_wire_frame(&WireFrame::FriendAction(friend_pkt.clone())).unwrap();
+        assert_eq!(decode_wire_frame(&fa_bytes).unwrap(), WireFrame::FriendAction(friend_pkt));
+
+        db.upsert_peer(&PeerRecord {
+            node_id: "peer-1".into(),
+            x25519_pub: "aa".repeat(32),
+            member_number: 2,
+            username: "peer1".into(),
+            display_name: "Peer 1".into(),
+            pronouns: String::new(),
+            bio: String::new(),
+            presence_status: "online".into(),
+            custom_status: String::new(),
+            avatar_path: String::new(),
+            banner_path: String::new(),
+            joined_at_ms: 10,
+            last_seen_ms: 10,
+            relay_url: String::new(),
+            is_online: true,
+            is_blocked: false,
+            friend_status: "outgoing_pending".into(),
+        })
+        .unwrap();
+        db.update_peer_friend_status("peer-1", "friends").unwrap();
+        // Profile upsert with default 'none' must not clobber accepted 'friends' status.
+        db.upsert_peer(&PeerRecord {
+            node_id: "peer-1".into(),
+            x25519_pub: "aa".repeat(32),
+            member_number: 2,
+            username: "peer1".into(),
+            display_name: "Peer 1 Renamed".into(),
+            pronouns: String::new(),
+            bio: String::new(),
+            presence_status: "online".into(),
+            custom_status: String::new(),
+            avatar_path: String::new(),
+            banner_path: String::new(),
+            joined_at_ms: 10,
+            last_seen_ms: 20,
+            relay_url: String::new(),
+            is_online: true,
+            is_blocked: false,
+            friend_status: "none".into(),
+        })
+        .unwrap();
+        assert_eq!(db.get_peer_friend_status("peer-1").unwrap(), "friends");
+
+        let ss_bytes = encode_wire_frame(&WireFrame::ScreenFrame(crate::wire::ScreenSharePacket {
+            call_id: "call-1".into(),
+            conversation_id: "conv-1".into(),
+            sender_node_id: [2u8; 32],
+            seq: 1,
+            width: 960,
+            height: 2128,
+            codec: "h264".into(),
+            is_keyframe: true,
+            timestamp_us: 1000,
+            nal_bytes: vec![0, 0, 0, 1, 0x67, 0x42],
+        }))
+        .unwrap();
+        assert!(matches!(decode_wire_frame(&ss_bytes).unwrap(), WireFrame::ScreenFrame(_)));
 
         voice.stop_call();
     }

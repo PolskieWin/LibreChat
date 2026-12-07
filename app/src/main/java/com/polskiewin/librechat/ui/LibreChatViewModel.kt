@@ -83,6 +83,7 @@ class LibreChatViewModel(application: Application) : AndroidViewModel(applicatio
     private val typingExpiryJobs = mutableMapOf<String, Job>()
     private val transferSamples = mutableMapOf<String, Pair<Long, Long>>() // transferId -> (bytes, timestampMs)
     private var lastTypingSentMs = 0L
+    private var typingAutoStopJob: Job? = null
 
     init {
         initializeEngine()
@@ -341,7 +342,7 @@ class LibreChatViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun connectPeerTicket(ticket: String) {
+    fun connectPeerTicket(ticket: String, sendFriendRequest: Boolean = false) {
         viewModelScope.launch {
             _ui.update { it.copy(busyMessage = "Hole-punching QUIC peer...", errorBanner = null) }
             val res = withContext(Dispatchers.IO) {
@@ -349,6 +350,11 @@ class LibreChatViewModel(application: Application) : AndroidViewModel(applicatio
             }
             if (res.ok && res.data != null) {
                 val peer = res.data
+                if (sendFriendRequest) {
+                    withContext(Dispatchers.IO) {
+                        LibreChatNative.sendFriendRequest(peer.nodeId)
+                    }
+                }
                 val dmRes = withContext(Dispatchers.IO) {
                     decodeResponse<ConversationSummary>(LibreChatNative.openOrCreateDm(peer.nodeId))
                 }
@@ -356,9 +362,66 @@ class LibreChatViewModel(application: Application) : AndroidViewModel(applicatio
                 if (dmRes.ok && dmRes.data != null) {
                     openConversation(dmRes.data.id)
                 }
-                _ui.update { it.copy(busyMessage = null, statusBanner = "Connected E2EE session with ${peer.displayName}") }
+                val msg = if (sendFriendRequest) {
+                    "Connected & friend request sent to ${peer.displayName}"
+                } else {
+                    "Connected E2EE session with ${peer.displayName}"
+                }
+                _ui.update { it.copy(busyMessage = null, statusBanner = msg) }
             } else {
                 _ui.update { it.copy(busyMessage = null, errorBanner = res.error ?: "Peer connection failed") }
+            }
+        }
+    }
+
+    fun sendFriendRequest(peerNodeId: String) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                decodeResponse<PeerRecord>(LibreChatNative.sendFriendRequest(peerNodeId))
+            }
+            if (res.ok && res.data != null) {
+                refreshLists()
+                val msg = if (res.data.friendStatus == "friends") {
+                    "You are now friends with ${res.data.displayName}"
+                } else {
+                    "Friend request sent to ${res.data.displayName}"
+                }
+                _ui.update { it.copy(statusBanner = msg) }
+            } else {
+                _ui.update { it.copy(errorBanner = res.error ?: "Failed to send friend request") }
+            }
+        }
+    }
+
+    fun respondFriendRequest(peerNodeId: String, accept: Boolean) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                decodeResponse<PeerRecord>(LibreChatNative.respondFriendRequest(peerNodeId, accept))
+            }
+            if (res.ok && res.data != null) {
+                refreshLists()
+                val msg = if (accept) {
+                    "Accepted ${res.data.displayName}'s friend request"
+                } else {
+                    "Declined ${res.data.displayName}'s friend request"
+                }
+                _ui.update { it.copy(statusBanner = msg) }
+            } else {
+                _ui.update { it.copy(errorBanner = res.error ?: "Friend action failed") }
+            }
+        }
+    }
+
+    fun removeFriend(peerNodeId: String) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                decodeResponse<PeerRecord>(LibreChatNative.removeFriend(peerNodeId))
+            }
+            if (res.ok && res.data != null) {
+                refreshLists()
+                _ui.update { it.copy(statusBanner = "Removed ${res.data.displayName} from friends") }
+            } else {
+                _ui.update { it.copy(errorBanner = res.error ?: "Failed to remove friend") }
             }
         }
     }
@@ -444,11 +507,27 @@ class LibreChatViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun onComposerTyping(conversationId: String, isTyping: Boolean) {
+        typingAutoStopJob?.cancel()
+        if (!isTyping) {
+            lastTypingSentMs = 0L
+            viewModelScope.launch(Dispatchers.IO) {
+                LibreChatNative.sendTyping(conversationId, false)
+            }
+            return
+        }
         val now = System.currentTimeMillis()
-        if (isTyping && now - lastTypingSentMs < 1500L) return
-        lastTypingSentMs = now
-        viewModelScope.launch(Dispatchers.IO) {
-            LibreChatNative.sendTyping(conversationId, isTyping)
+        if (now - lastTypingSentMs >= 1400L) {
+            lastTypingSentMs = now
+            viewModelScope.launch(Dispatchers.IO) {
+                LibreChatNative.sendTyping(conversationId, true)
+            }
+        }
+        typingAutoStopJob = viewModelScope.launch {
+            delay(2800L)
+            lastTypingSentMs = 0L
+            withContext(Dispatchers.IO) {
+                LibreChatNative.sendTyping(conversationId, false)
+            }
         }
     }
 
@@ -765,6 +844,20 @@ class LibreChatViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch(Dispatchers.Main.immediate) {
             when (ev.type) {
                 "message_received", "message_updated", "reaction_updated", "read_receipt" -> {
+                    if (ev.type == "message_received" && ev.senderNodeId.isNotBlank()) {
+                        val key = "${ev.conversationId}:${ev.senderNodeId}"
+                        typingExpiryJobs.remove(key)?.cancel()
+                        _ui.update { state ->
+                            val nextMap = state.typingPeers.toMutableMap()
+                            val set = nextMap[ev.conversationId].orEmpty().toMutableSet()
+                            if (set.remove(ev.senderNodeId)) {
+                                if (set.isEmpty()) nextMap.remove(ev.conversationId) else nextMap[ev.conversationId] = set
+                                state.copy(typingPeers = nextMap)
+                            } else {
+                                state
+                            }
+                        }
+                    }
                     refreshLists()
                     if (_ui.value.activeConversationId == ev.conversationId) {
                         refreshMessages(ev.conversationId)

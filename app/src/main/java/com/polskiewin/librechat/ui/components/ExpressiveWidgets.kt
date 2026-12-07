@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.view.ViewGroup
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
@@ -13,6 +14,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,14 +24,17 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -42,9 +48,12 @@ import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.GroupAdd
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PersonAdd
@@ -62,6 +71,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -84,10 +94,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -96,6 +109,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
@@ -231,6 +246,7 @@ fun ExpressiveMediaAttachmentCard(
     val isAudio = mimeType.startsWith("audio/") || fileName.endsWith(".mp3", ignoreCase = true)
     val isApk = mimeType == "application/vnd.android.package-archive" || fileName.endsWith(".apk", ignoreCase = true)
     val isPdf = mimeType == "application/pdf" || fileName.endsWith(".pdf", ignoreCase = true)
+    var showFullscreenImage by remember { mutableStateOf(false) }
 
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -242,20 +258,42 @@ fun ExpressiveMediaAttachmentCard(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             if (isImage && isCompleted && resolvedFile != null) {
-                AsyncImage(
-                    model = resolvedFile,
-                    contentDescription = fileName,
-                    contentScale = ContentScale.Crop,
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 220.dp)
+                        .heightIn(max = 240.dp)
                         .clip(MaterialTheme.shapes.small)
-                        .clickable {
-                            MediaIntentHelper.openLocalFileIntent(context, resolvedFile.absolutePath, mimeType)
-                        }
-                )
+                        .clickable { showFullscreenImage = true }
+                ) {
+                    AsyncImage(
+                        model = resolvedFile,
+                        contentDescription = fileName,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Surface(
+                        shape = CircleShape,
+                        color = Color.Black.copy(alpha = 0.6f),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Fullscreen,
+                            contentDescription = "Fullscreen image",
+                            tint = Color.White,
+                            modifier = Modifier
+                                .padding(6.dp)
+                                .size(18.dp)
+                        )
+                    }
+                }
             } else if (isVideo && isCompleted && resolvedFile != null) {
-                InlineVideoPlayer(file = resolvedFile)
+                InlineVideoPlayer(
+                    file = resolvedFile,
+                    fileName = fileName,
+                    mimeType = mimeType
+                )
             } else if (isAudio && isCompleted && resolvedFile != null) {
                 InlineAudioPlayer(file = resolvedFile, title = fileName)
             }
@@ -336,6 +374,134 @@ fun ExpressiveMediaAttachmentCard(
             }
         }
     }
+
+    if (showFullscreenImage && resolvedFile != null) {
+        FullscreenImageViewerDialog(
+            file = resolvedFile,
+            fileName = fileName,
+            mimeType = mimeType,
+            onDismiss = { showFullscreenImage = false }
+        )
+    }
+}
+
+@Composable
+private fun FullscreenImageViewerDialog(
+    file: File,
+    fileName: String,
+    mimeType: String,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    var scale by remember { mutableFloatStateOf(1f) }
+    var offset by remember { mutableStateOf(Offset.Zero) }
+    var showHud by remember { mutableStateOf(true) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
+        BackHandler(onBack = onDismiss)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+                .pointerInput(Unit) {
+                    detectTapGestures(
+                        onTap = { showHud = !showHud },
+                        onDoubleTap = {
+                            if (scale > 1.2f) {
+                                scale = 1f
+                                offset = Offset.Zero
+                            } else {
+                                scale = 2.5f
+                            }
+                        }
+                    )
+                }
+                .pointerInput(Unit) {
+                    detectTransformGestures { _, pan, zoom, _ ->
+                        val nextScale = (scale * zoom).coerceIn(1f, 5f)
+                        scale = nextScale
+                        offset = if (nextScale > 1f) {
+                            offset + pan
+                        } else {
+                            Offset.Zero
+                        }
+                    }
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            AsyncImage(
+                model = file,
+                contentDescription = fileName,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer(
+                        scaleX = scale,
+                        scaleY = scale,
+                        translationX = offset.x,
+                        translationY = offset.y
+                    )
+            )
+
+            AnimatedVisibility(
+                visible = showHud,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .windowInsetsPadding(WindowInsets.safeDrawing)
+                    .padding(14.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = Color.Black.copy(alpha = 0.72f),
+                        modifier = Modifier.weight(1f, fill = false)
+                    ) {
+                        Text(
+                            text = fileName,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        IconButton(
+                            onClick = {
+                                MediaIntentHelper.openLocalFileIntent(context, file.absolutePath, mimeType)
+                            },
+                            colors = IconButtonDefaults.iconButtonColors(
+                                containerColor = Color.Black.copy(alpha = 0.72f),
+                                contentColor = Color.White
+                            )
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "Open externally")
+                        }
+                        IconButton(
+                            onClick = onDismiss,
+                            colors = IconButtonDefaults.iconButtonColors(
+                                containerColor = Color.Black.copy(alpha = 0.72f),
+                                contentColor = Color.White
+                            )
+                        ) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Close fullscreen")
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -408,9 +574,15 @@ private fun InlineAudioPlayer(file: File, title: String) {
 }
 
 @Composable
-private fun InlineVideoPlayer(file: File) {
+private fun InlineVideoPlayer(
+    file: File,
+    fileName: String,
+    mimeType: String,
+) {
     val context = LocalContext.current
     var activatePlayer by remember { mutableStateOf(false) }
+    var isFullscreen by remember { mutableStateOf(false) }
+    var resumePositionMs by remember { mutableLongStateOf(0L) }
 
     if (!activatePlayer) {
         Surface(
@@ -422,39 +594,196 @@ private fun InlineVideoPlayer(file: File) {
             color = MaterialTheme.colorScheme.surfaceContainerLowest
         ) {
             Box(contentAlignment = Alignment.Center) {
-                FilledTonalButton(onClick = { activatePlayer = true }) {
-                    Icon(Icons.Rounded.PlayArrow, contentDescription = null)
-                    Spacer(Modifier.width(6.dp))
-                    Text("Play MP4 Inline")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilledTonalButton(onClick = { activatePlayer = true }) {
+                        Icon(Icons.Rounded.PlayArrow, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Play Video")
+                    }
+                    FilledTonalIconButton(
+                        onClick = {
+                            resumePositionMs = 0L
+                            isFullscreen = true
+                        }
+                    ) {
+                        Icon(Icons.Rounded.Fullscreen, contentDescription = "Fullscreen video")
+                    }
                 }
             }
         }
-    } else {
+    } else if (!isFullscreen) {
         val player = remember(file.absolutePath) {
             ExoPlayer.Builder(context).build().apply {
                 setMediaItem(MediaItem.fromUri(android.net.Uri.fromFile(file)))
                 prepare()
+                if (resumePositionMs > 0L) seekTo(resumePositionMs)
                 playWhenReady = true
             }
         }
         DisposableEffect(player) {
-            onDispose { player.release() }
+            onDispose {
+                resumePositionMs = player.currentPosition
+                player.release()
+            }
         }
-        AndroidView(
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .clip(MaterialTheme.shapes.small)
+        ) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    PlayerView(ctx).apply {
+                        this.player = player
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                    }
+                }
+            )
+            IconButton(
+                onClick = {
+                    resumePositionMs = player.currentPosition
+                    player.pause()
+                    isFullscreen = true
+                },
+                colors = IconButtonDefaults.iconButtonColors(
+                    containerColor = Color.Black.copy(alpha = 0.65f),
+                    contentColor = Color.White
+                ),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+            ) {
+                Icon(Icons.Rounded.Fullscreen, contentDescription = "Fullscreen video")
+            }
+        }
+    } else {
+        Surface(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
                 .clip(MaterialTheme.shapes.small),
-            factory = { ctx ->
-                PlayerView(ctx).apply {
-                    this.player = player
-                    layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
-                    )
-                }
+            color = Color.Black
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Text("Playing in fullscreen...", style = MaterialTheme.typography.labelMedium, color = Color.White)
+            }
+        }
+    }
+
+    if (isFullscreen) {
+        FullscreenVideoPlayerDialog(
+            file = file,
+            fileName = fileName,
+            mimeType = mimeType,
+            initialPositionMs = resumePositionMs,
+            onDismiss = { lastPosMs ->
+                resumePositionMs = lastPosMs
+                isFullscreen = false
             }
         )
+    }
+}
+
+@Composable
+private fun FullscreenVideoPlayerDialog(
+    file: File,
+    fileName: String,
+    mimeType: String,
+    initialPositionMs: Long,
+    onDismiss: (lastPosMs: Long) -> Unit,
+) {
+    val context = LocalContext.current
+    val player = remember(file.absolutePath) {
+        ExoPlayer.Builder(context).build().apply {
+            setMediaItem(MediaItem.fromUri(android.net.Uri.fromFile(file)))
+            prepare()
+            if (initialPositionMs > 0L) seekTo(initialPositionMs)
+            playWhenReady = true
+        }
+    }
+    DisposableEffect(player) {
+        onDispose { player.release() }
+    }
+
+    Dialog(
+        onDismissRequest = { onDismiss(player.currentPosition) },
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
+        BackHandler { onDismiss(player.currentPosition) }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black),
+            contentAlignment = Alignment.Center
+        ) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    PlayerView(ctx).apply {
+                        this.player = player
+                        useController = true
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                    }
+                }
+            )
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .windowInsetsPadding(WindowInsets.safeDrawing)
+                    .padding(14.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = Color.Black.copy(alpha = 0.72f),
+                    modifier = Modifier.weight(1f, fill = false)
+                ) {
+                    Text(
+                        text = fileName,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    IconButton(
+                        onClick = {
+                            MediaIntentHelper.openLocalFileIntent(context, file.absolutePath, mimeType)
+                        },
+                        colors = IconButtonDefaults.iconButtonColors(
+                            containerColor = Color.Black.copy(alpha = 0.72f),
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "Open externally")
+                    }
+                    IconButton(
+                        onClick = { onDismiss(player.currentPosition) },
+                        colors = IconButtonDefaults.iconButtonColors(
+                            containerColor = Color.Black.copy(alpha = 0.72f),
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Icon(Icons.Rounded.FullscreenExit, contentDescription = "Exit fullscreen video")
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -463,13 +792,14 @@ fun AddPeerOrGroupSheet(
     myTicket: String,
     peers: List<PeerRecord>,
     onDismiss: () -> Unit,
-    onConnectTicket: (String) -> Unit,
+    onConnectTicket: (String, Boolean) -> Unit,
     onCreateGroup: (title: String, topic: String, members: List<String>) -> Unit,
     onJoinGroup: (inviteCode: String) -> Unit,
 ) {
     val context = LocalContext.current
-    var tab by remember { mutableStateOf(0) } // 0 = Pair Peer, 1 = New Group, 2 = Join Group
+    var tab by remember { mutableStateOf(0) } // 0 = Pair/Friend, 1 = New Group, 2 = Join Group
     var ticketInput by remember { mutableStateOf("") }
+    var sendFriendRequestOnPair by remember { mutableStateOf(true) }
     var groupTitle by remember { mutableStateOf("") }
     var groupTopic by remember { mutableStateOf("") }
     var inviteInput by remember { mutableStateOf("") }
@@ -511,9 +841,10 @@ fun AddPeerOrGroupSheet(
                         checked = tab == idx,
                         onCheckedChange = { tab = idx },
                         shapes = shapes,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text(label, maxLines = 1)
+                        Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -577,10 +908,27 @@ fun AddPeerOrGroupSheet(
                         modifier = Modifier.fillMaxWidth()
                     )
 
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(MaterialTheme.shapes.small)
+                            .clickable { sendFriendRequestOnPair = !sendFriendRequestOnPair }
+                    ) {
+                        Checkbox(
+                            checked = sendFriendRequestOnPair,
+                            onCheckedChange = { sendFriendRequestOnPair = it }
+                        )
+                        Text(
+                            text = "Also send sovereign friend request",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+
                     Button(
                         onClick = {
                             if (ticketInput.isNotBlank()) {
-                                onConnectTicket(ticketInput)
+                                onConnectTicket(ticketInput, sendFriendRequestOnPair)
                                 onDismiss()
                             }
                         },
@@ -589,7 +937,10 @@ fun AddPeerOrGroupSheet(
                     ) {
                         Icon(Icons.Rounded.PersonAdd, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
-                        Text("Connect & Exchange Keys")
+                        Text(
+                            if (sendFriendRequestOnPair) "Connect & Add Friend"
+                            else "Connect & Exchange Keys"
+                        )
                     }
                 }
 

@@ -721,6 +721,46 @@ pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNativ
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNative_sendFriendRequest(
+    mut env: JNIEnv,
+    _cls: JClass,
+    peer_node_id: JString,
+) -> jstring {
+    jni_guard(&mut env, |env| {
+        let eng = get_engine()?;
+        let pid = str_arg(env, &peer_node_id)?;
+        eng.send_friend_request(&pid)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNative_respondFriendRequest(
+    mut env: JNIEnv,
+    _cls: JClass,
+    peer_node_id: JString,
+    accept: jni::sys::jboolean,
+) -> jstring {
+    jni_guard(&mut env, |env| {
+        let eng = get_engine()?;
+        let pid = str_arg(env, &peer_node_id)?;
+        eng.respond_friend_request(&pid, accept != 0)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNative_removeFriend(
+    mut env: JNIEnv,
+    _cls: JClass,
+    peer_node_id: JString,
+) -> jstring {
+    jni_guard(&mut env, |env| {
+        let eng = get_engine()?;
+        let pid = str_arg(env, &peer_node_id)?;
+        eng.remove_friend(&pid)
+    })
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNative_shutdownCore(
     _env: JNIEnv,
     _cls: JClass,

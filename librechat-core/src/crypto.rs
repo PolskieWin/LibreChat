@@ -11,8 +11,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{LibreChatError, Result};
 use crate::wire::{
-    EncryptedChatEnvelope, EphemeralDatagram, SignedDeleteMessage, SignedGroupInvite,
-    SignedProfilePacket, SignedReadReceipt,
+    EncryptedChatEnvelope, EphemeralDatagram, SignedDeleteMessage, SignedFriendAction,
+    SignedGroupInvite, SignedProfilePacket, SignedReadReceipt,
 };
 
 const BACKUP_MAGIC: &str = "LCKEY1";
@@ -447,6 +447,30 @@ impl SovereignIdentity {
         pkt
     }
 
+    /// Sign a sovereign friend request/accept/decline/remove action.
+    pub fn sign_friend_action(
+        &self,
+        sender_username: String,
+        sender_display_name: String,
+        target_node_id: [u8; 32],
+        action: String,
+        sent_at_ms: i64,
+    ) -> SignedFriendAction {
+        let mut pkt = SignedFriendAction {
+            sender_node_id: self.ed25519_public(),
+            sender_x25519_pub: self.x25519_public(),
+            sender_username,
+            sender_display_name,
+            target_node_id,
+            action,
+            sent_at_ms,
+            signature: [0u8; 64],
+        };
+        let digest = friend_action_digest(&pkt);
+        pkt.signature = self.signing_key.sign(&digest).to_bytes();
+        pkt
+    }
+
     /// Sign a presence heartbeat datagram.
     pub fn sign_presence_heartbeat(
         &self,
@@ -521,6 +545,16 @@ pub fn verify_presence_heartbeat(
     let digest = presence_digest(sender_node_id, status, custom_status, sent_at_ms);
     vk.verify(&digest, &sig)
         .map_err(|_| LibreChatError::Crypto("presence heartbeat signature invalid".into()))
+}
+
+/// Verify Ed25519 signature of a `SignedFriendAction`.
+pub fn verify_friend_action(pkt: &SignedFriendAction) -> Result<()> {
+    let vk = VerifyingKey::from_bytes(&pkt.sender_node_id)
+        .map_err(|e| LibreChatError::Crypto(format!("invalid friend action ed25519 pubkey: {e}")))?;
+    let sig = Signature::from_bytes(&pkt.signature);
+    let digest = friend_action_digest(pkt);
+    vk.verify(&digest, &sig)
+        .map_err(|_| LibreChatError::Crypto("friend action signature invalid".into()))
 }
 
 /// Derive a 32-byte key from an ephemeral X25519 shared secret with transcript binding.
@@ -667,6 +701,22 @@ fn presence_digest(
     h.update(&(custom_status.len() as u32).to_le_bytes());
     h.update(custom_status.as_bytes());
     h.update(&sent_at_ms.to_le_bytes());
+    *h.finalize().as_bytes()
+}
+
+fn friend_action_digest(f: &SignedFriendAction) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"LibreChat/v1/FriendAction");
+    h.update(&f.sender_node_id);
+    h.update(&f.sender_x25519_pub);
+    h.update(&(f.sender_username.len() as u32).to_le_bytes());
+    h.update(f.sender_username.as_bytes());
+    h.update(&(f.sender_display_name.len() as u32).to_le_bytes());
+    h.update(f.sender_display_name.as_bytes());
+    h.update(&f.target_node_id);
+    h.update(&(f.action.len() as u32).to_le_bytes());
+    h.update(f.action.as_bytes());
+    h.update(&f.sent_at_ms.to_le_bytes());
     *h.finalize().as_bytes()
 }
 

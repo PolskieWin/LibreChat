@@ -73,6 +73,15 @@ class ModelSerializationTest {
         )
         assertEquals("text", msg.kind)
         assertEquals(emptyList<Any>(), msg.reactions)
+
+        val peerDefault = json.decodeFromString<com.polskiewin.librechat.model.PeerRecord>(
+            """{"node_id":"n1","x25519_pub":"x1","username":"bob","display_name":"Bob"}"""
+        )
+        assertEquals("none", peerDefault.friendStatus)
+        val peerFriend = json.decodeFromString<com.polskiewin.librechat.model.PeerRecord>(
+            """{"node_id":"n1","x25519_pub":"x1","username":"bob","display_name":"Bob","friend_status":"friends"}"""
+        )
+        assertEquals("friends", peerFriend.friendStatus)
     }
 
     @Test

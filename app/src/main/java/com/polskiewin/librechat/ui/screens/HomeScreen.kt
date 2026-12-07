@@ -23,16 +23,22 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.ChatBubble
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.GroupAdd
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.People
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
@@ -42,6 +48,7 @@ import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MediumFlexibleTopAppBar
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.ShortNavigationBar
@@ -56,10 +63,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -80,7 +89,10 @@ fun HomeScreen(
     ui: LibreChatUiState,
     onOpenConversation: (String) -> Unit,
     onOpenDmWithPeer: (String) -> Unit,
-    onConnectTicket: (String) -> Unit,
+    onConnectTicket: (String, Boolean) -> Unit,
+    onSendFriendRequest: (String) -> Unit,
+    onRespondFriendRequest: (String, Boolean) -> Unit,
+    onRemoveFriend: (String) -> Unit,
     onCreateGroup: (String, String, List<String>) -> Unit,
     onJoinGroup: (String) -> Unit,
     onUpdateProfile: (String, String, String, Uri?, Uri?) -> Unit,
@@ -91,12 +103,15 @@ fun HomeScreen(
     onOpenCallStage: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
-    var currentTab by remember { mutableIntStateOf(0) } // 0 = Chats, 1 = Peers, 2 = Profile
+    var currentTab by rememberSaveable { mutableIntStateOf(0) } // 0 = Chats, 1 = Friends, 2 = Profile
     var searchQuery by remember { mutableStateOf("") }
     var showMeshSheet by remember { mutableStateOf(false) }
     var showSplitMenu by remember { mutableStateOf(false) }
     var inspectedPeer by remember { mutableStateOf<PeerRecord?>(null) }
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val pendingFriendCount = remember(ui.peers) {
+        ui.peers.count { it.friendStatus == "incoming_pending" && !it.isBlocked }
+    }
 
     Scaffold(
         modifier = Modifier
@@ -111,7 +126,7 @@ fun HomeScreen(
                     Text(
                         text = when (currentTab) {
                             0 -> "LibreChat"
-                            1 -> "Peer Mesh"
+                            1 -> "Friends & Mesh"
                             else -> "Sovereign Profile"
                         },
                         style = MaterialTheme.typography.headlineMediumEmphasized
@@ -119,10 +134,11 @@ fun HomeScreen(
                 },
                 subtitle = {
                     val onlineCount = ui.peers.count { it.isOnline }
+                    val friendsCount = ui.peers.count { it.friendStatus == "friends" && !it.isBlocked }
                     Text(
                         text = when (currentTab) {
                             0 -> "${ui.conversations.size} encrypted threads"
-                            1 -> "$onlineCount online · ${ui.peers.size} known peers"
+                            1 -> "$friendsCount friends · $onlineCount online"
                             else -> "@${ui.localProfile?.username ?: "sovereign"}"
                         }
                     )
@@ -192,8 +208,18 @@ fun HomeScreen(
                 ShortNavigationBarItem(
                     selected = currentTab == 1,
                     onClick = { currentTab = 1 },
-                    icon = { Icon(Icons.Rounded.People, contentDescription = "Peers") },
-                    label = { Text("Peers") }
+                    icon = {
+                        BadgedBox(
+                            badge = {
+                                if (pendingFriendCount > 0) {
+                                    Badge { Text(pendingFriendCount.toString()) }
+                                }
+                            }
+                        ) {
+                            Icon(Icons.Rounded.People, contentDescription = "Friends")
+                        }
+                    },
+                    label = { Text("Friends") }
                 )
                 ShortNavigationBarItem(
                     selected = currentTab == 2,
@@ -260,7 +286,7 @@ fun HomeScreen(
                     value = searchQuery,
                     onValueChange = { searchQuery = it },
                     placeholder = {
-                        Text(if (currentTab == 0) "Search conversations..." else "Search peers...")
+                        Text(if (currentTab == 0) "Search conversations..." else "Search friends & peers...")
                     },
                     leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                     singleLine = true,
@@ -310,11 +336,24 @@ fun HomeScreen(
                                 it.username.contains(searchQuery, ignoreCase = true)
                         }
                     }
+                    val incomingRequests = remember(filteredPeers) {
+                        filteredPeers.filter { it.friendStatus == "incoming_pending" && !it.isBlocked }
+                    }
+                    val friends = remember(filteredPeers) {
+                        filteredPeers.filter { it.friendStatus == "friends" && !it.isBlocked }
+                    }
+                    val otherPeers = remember(filteredPeers) {
+                        filteredPeers.filter {
+                            it.friendStatus != "incoming_pending" &&
+                                (it.friendStatus != "friends" || it.isBlocked)
+                        }
+                    }
+
                     if (filteredPeers.isEmpty()) {
                         EmptyMeshState(
-                            title = "No Peers Connected",
-                            body = "Share your Ed25519/iroh QR ticket or paste a peer's LC1:... ticket to hole-punch a direct P2P QUIC channel.",
-                            actionLabel = "Pair First Peer",
+                            title = "No Friends or Peers Yet",
+                            body = "Share your Ed25519/iroh QR ticket or paste a peer's LC1:... ticket to pair and send a sovereign friend request.",
+                            actionLabel = "Add Friend or Pair Peer",
                             onAction = { showMeshSheet = true }
                         )
                     } else {
@@ -322,12 +361,61 @@ fun HomeScreen(
                             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            items(filteredPeers, key = { it.nodeId }) { peer ->
-                                PeerExpressiveCard(
-                                    peer = peer,
-                                    onClick = { inspectedPeer = peer },
-                                    onChatClick = { onOpenDmWithPeer(peer.nodeId) }
-                                )
+                            if (incomingRequests.isNotEmpty()) {
+                                item(key = "hdr_incoming") {
+                                    Text(
+                                        text = "Friend Requests (${incomingRequests.size})",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = LibreChatPalette.OnlineMint,
+                                        modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)
+                                    )
+                                }
+                                items(incomingRequests, key = { "req_${it.nodeId}" }) { peer ->
+                                    FriendRequestCard(
+                                        peer = peer,
+                                        onAccept = { onRespondFriendRequest(peer.nodeId, true) },
+                                        onDecline = { onRespondFriendRequest(peer.nodeId, false) },
+                                        onClick = { inspectedPeer = peer }
+                                    )
+                                }
+                            }
+
+                            if (friends.isNotEmpty()) {
+                                item(key = "hdr_friends") {
+                                    Text(
+                                        text = "Friends (${friends.size})",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.padding(top = 6.dp, bottom = 2.dp)
+                                    )
+                                }
+                                items(friends, key = { "fr_${it.nodeId}" }) { peer ->
+                                    PeerExpressiveCard(
+                                        peer = peer,
+                                        onClick = { inspectedPeer = peer },
+                                        onChatClick = { onOpenDmWithPeer(peer.nodeId) },
+                                        onAddFriendClick = { onSendFriendRequest(peer.nodeId) }
+                                    )
+                                }
+                            }
+
+                            if (otherPeers.isNotEmpty()) {
+                                item(key = "hdr_other") {
+                                    Text(
+                                        text = "Known Peers & Sent Requests (${otherPeers.size})",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(top = 6.dp, bottom = 2.dp)
+                                    )
+                                }
+                                items(otherPeers, key = { "peer_${it.nodeId}" }) { peer ->
+                                    PeerExpressiveCard(
+                                        peer = peer,
+                                        onClick = { inspectedPeer = peer },
+                                        onChatClick = { onOpenDmWithPeer(peer.nodeId) },
+                                        onAddFriendClick = { onSendFriendRequest(peer.nodeId) }
+                                    )
+                                }
                             }
                         }
                     }
@@ -347,10 +435,15 @@ fun HomeScreen(
         )
     }
 
-    val targetPeer = inspectedPeer
+    val targetPeer = inspectedPeer?.let { current ->
+        ui.peers.find { it.nodeId == current.nodeId } ?: current
+    }
     if (targetPeer != null) {
         PeerProfileSheet(
             peer = targetPeer,
+            onSendFriendRequest = { onSendFriendRequest(targetPeer.nodeId) },
+            onRespondFriendRequest = { accept -> onRespondFriendRequest(targetPeer.nodeId, accept) },
+            onRemoveFriend = { onRemoveFriend(targetPeer.nodeId) },
             onStartDm = { onOpenDmWithPeer(targetPeer.nodeId) },
             onToggleBlock = { block -> onToggleBlockPeer(targetPeer.nodeId, block) },
             onDismiss = { inspectedPeer = null }
@@ -454,10 +547,72 @@ private fun ConversationExpressiveCard(
 }
 
 @Composable
+private fun FriendRequestCard(
+    peer: PeerRecord,
+    onAccept: () -> Unit,
+    onDecline: () -> Unit,
+    onClick: () -> Unit,
+) {
+    Card(
+        onClick = onClick,
+        shape = MaterialTheme.shapes.large,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                ExpressivePeerAvatar(
+                    seed = peer.nodeId,
+                    displayName = peer.displayName,
+                    avatarPath = peer.avatarPath,
+                    size = 44.dp,
+                    presenceStatus = peer.presenceStatus
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(peer.displayName, style = MaterialTheme.typography.titleMediumEmphasized)
+                    Text(
+                        text = "@${peer.username} wants to be friends",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
+                    )
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = onAccept,
+                    colors = ButtonDefaults.buttonColors(containerColor = LibreChatPalette.OnlineMint),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Rounded.Check, contentDescription = null, tint = Color(0xFF032117), modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Accept", color = Color(0xFF032117), maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = onDecline,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Decline", maxLines = 1)
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun PeerExpressiveCard(
     peer: PeerRecord,
     onClick: () -> Unit,
     onChatClick: () -> Unit,
+    onAddFriendClick: () -> Unit,
 ) {
     Card(
         onClick = onClick,
@@ -479,7 +634,31 @@ private fun PeerExpressiveCard(
                 presenceStatus = peer.presenceStatus
             )
             Column(modifier = Modifier.weight(1f)) {
-                Text(peer.displayName, style = MaterialTheme.typography.titleMediumEmphasized)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = peer.displayName,
+                        style = MaterialTheme.typography.titleMediumEmphasized,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (peer.friendStatus == "outgoing_pending") {
+                        Surface(
+                            shape = MaterialTheme.shapes.extraSmall,
+                            color = MaterialTheme.colorScheme.secondaryContainer
+                        ) {
+                            Text(
+                                text = "Pending",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
                 Text(
                     text = "@${peer.username} · ID #${peer.memberNumber}",
                     style = MaterialTheme.typography.labelMedium,
@@ -496,6 +675,11 @@ private fun PeerExpressiveCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+            }
+            if (!peer.isBlocked && peer.friendStatus == "none") {
+                FilledTonalIconButton(onClick = onAddFriendClick) {
+                    Icon(Icons.Rounded.PersonAdd, contentDescription = "Add Friend")
+                }
             }
             FilledTonalButton(onClick = onChatClick) {
                 Icon(Icons.Rounded.ChatBubble, contentDescription = null, modifier = Modifier.size(16.dp))
