@@ -93,6 +93,8 @@ object LibreChatNative {
     ): String
     external fun getCallState(): String
     external fun declineIncomingCall(): String
+    external fun pushVoicePcmFrame(pcm: ShortArray, length: Int): Float
+    external fun popVoicePcmFrame(outPcm: ShortArray, length: Int): Int
 
     // librecord2: Presence & custom status, sender-only delete, peer blocking
     external fun setPresenceStatus(status: String, customStatus: String): String

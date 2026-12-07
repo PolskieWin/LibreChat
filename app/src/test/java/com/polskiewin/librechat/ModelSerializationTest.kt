@@ -45,7 +45,8 @@ class ModelSerializationTest {
                   }
                 ],
                 "started_at_ms": 1700000000000,
-                "mic_level": 0.0
+                "mic_level": 0.0,
+                "state_seq": 7
               }
             }
         """.trimIndent()
@@ -58,6 +59,7 @@ class ModelSerializationTest {
         assertEquals("abcd", snap.localNodeId)
         assertTrue(snap.muted)
         assertTrue(snap.screenSharing)
+        assertEquals(7L, snap.stateSeq)
         assertEquals(1, snap.participants.size)
     }
 

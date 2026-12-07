@@ -35,9 +35,8 @@ thiserror = "2"
 parking_lot = "0.12"
 uuid = { version = "1", features = ["v4"] }
 
-# Low-latency Android audio + Opus voice codec (enabled on Android target)
+# Opus voice codec for Android VoIP audio pipeline
 [target.'cfg(target_os = "android")'.dependencies]
-oboe = "0.6.1"
 opusic-sys = { version = "0.7.9", features = ["bundled"] }
 
 [dev-dependencies]

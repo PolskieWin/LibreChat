@@ -604,26 +604,27 @@ class LibreChatViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun startVoiceCall(conversationId: String, title: String) {
         viewModelScope.launch {
-            val ctx = getApplication<Application>()
-            val svcIntent = Intent(ctx, CallMediaService::class.java).apply {
-                action = CallMediaService.ACTION_START_CALL
-                putExtra(CallMediaService.EXTRA_CONVERSATION_ID, conversationId)
-                putExtra(CallMediaService.EXTRA_TITLE, title)
-                putExtra(CallMediaService.EXTRA_SPEAKER_ON, _ui.value.isSpeakerOn)
-            }
-            ctx.startForegroundService(svcIntent)
             val res = withContext(Dispatchers.IO) {
                 decodeResponse<CallStateSnapshot>(LibreChatNative.startVoiceCall(conversationId))
             }
             if (res.ok && res.data != null) {
                 _ui.update { it.copy(callState = res.data) }
+                val ctx = getApplication<Application>()
+                val svcIntent = Intent(ctx, CallMediaService::class.java).apply {
+                    action = CallMediaService.ACTION_START_CALL
+                    putExtra(CallMediaService.EXTRA_CONVERSATION_ID, conversationId)
+                    putExtra(CallMediaService.EXTRA_TITLE, title)
+                    putExtra(CallMediaService.EXTRA_SPEAKER_ON, _ui.value.isSpeakerOn)
+                }
+                ctx.startForegroundService(svcIntent)
             } else {
-                ctx.startService(Intent(ctx, CallMediaService::class.java).apply {
-                    action = CallMediaService.ACTION_STOP_ALL
-                })
                 _ui.update { it.copy(errorBanner = res.error ?: "Failed to start voice call") }
             }
         }
+    }
+
+    fun reportError(message: String) {
+        _ui.update { it.copy(errorBanner = message) }
     }
 
     fun toggleSpeaker() {
@@ -826,12 +827,17 @@ class LibreChatViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                 }
                 "call_state" -> {
-                    if (ev.callState != null) {
-                        val wasRemoteSharing = _ui.value.callState.remoteScreenActive
-                        if (wasRemoteSharing && !ev.callState.remoteScreenActive) {
-                            screenShareDecoder.stop()
+                    val incomingState = ev.callState
+                    if (incomingState != null) {
+                        _ui.update { current ->
+                            if (incomingState.stateSeq != 0L && incomingState.stateSeq < current.callState.stateSeq) {
+                                return@update current
+                            }
+                            if (current.callState.remoteScreenActive && !incomingState.remoteScreenActive) {
+                                screenShareDecoder.stop()
+                            }
+                            current.copy(callState = incomingState)
                         }
-                        _ui.update { it.copy(callState = ev.callState) }
                     }
                 }
                 "screen_frame" -> {

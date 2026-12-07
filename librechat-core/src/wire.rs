@@ -19,6 +19,7 @@ pub enum WireFrame {
     ReadReceipt(SignedReadReceipt),
     ScreenFrame(ScreenSharePacket),
     DeleteMessage(SignedDeleteMessage),
+    CallStateSync(CallStatePacket),
 }
 
 /// Signed sovereign profile metadata exchanged directly between peers.
@@ -131,6 +132,19 @@ pub struct ScreenSharePacket {
     pub nal_bytes: Vec<u8>,
 }
 
+/// Authoritative voice call membership, mute/deafen, and screen-share state delivered reliably.
+#[derive(Archive, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct CallStatePacket {
+    pub call_id: String,
+    pub conversation_id: String,
+    pub sender_node_id: [u8; 32],
+    pub in_call: bool,
+    pub muted: bool,
+    pub deafened: bool,
+    pub screen_sharing: bool,
+    pub updated_at_ms: i64,
+}
+
 /// Unpersisted real-time QUIC datagram (typing pulse, presence heartbeat, Opus voice, call state sync).
 #[derive(Archive, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum EphemeralDatagram {
@@ -154,6 +168,7 @@ pub enum EphemeralDatagram {
         seq: u32,
         muted: bool,
         deafened: bool,
+        speaking: bool,
         opus_frame: Vec<u8>,
     },
     CallStateSync {
@@ -165,6 +180,14 @@ pub enum EphemeralDatagram {
         deafened: bool,
         screen_sharing: bool,
         updated_at_ms: i64,
+    },
+    CallDatagramPing {
+        sender_node_id: [u8; 32],
+        ts_ms: i64,
+    },
+    CallDatagramPong {
+        sender_node_id: [u8; 32],
+        ts_ms: i64,
     },
 }
 

@@ -5,6 +5,7 @@ import android.view.SurfaceView
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -12,6 +13,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -64,6 +67,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,12 +79,14 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.polskiewin.librechat.call.ScreenShareDecoder
+import com.polskiewin.librechat.call.VoiceAudioEngine
 import com.polskiewin.librechat.model.CallParticipantState
 import com.polskiewin.librechat.model.CallStateSnapshot
 import com.polskiewin.librechat.ui.components.ExpressivePeerAvatar
 import com.polskiewin.librechat.ui.theme.LibreChatPalette
 import kotlinx.coroutines.delay
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun VoiceCallOverlay(
     callState: CallStateSnapshot,
@@ -93,16 +99,16 @@ fun VoiceCallOverlay(
     onEndCall: () -> Unit,
     onMinimize: () -> Unit,
 ) {
-    val scope = rememberCoroutineScope()
     val videoSize by screenShareDecoder.videoSize.collectAsStateWithLifecycle()
+    val liveLocalMicLevel by VoiceAudioEngine.liveMicLevel.collectAsStateWithLifecycle()
     val videoRatio = remember(videoSize) {
         if (videoSize.first > 0 && videoSize.second > 0) {
-            (videoSize.first.toFloat() / videoSize.second.toFloat()).coerceIn(0.4f, 2.5f)
+            (videoSize.first.toFloat() / videoSize.second.toFloat()).coerceIn(0.35f, 2.8f)
         } else {
-            9f / 16f
+            9f / 20f
         }
     }
-    var isFullscreenScreenShare by remember { mutableStateOf(false) }
+    var isFullscreenScreenShare by rememberSaveable { mutableStateOf(false) }
     var elapsedSec by remember(callState.startedAtMs) { mutableLongStateOf(0L) }
 
     LaunchedEffect(callState.remoteScreenActive) {
@@ -160,7 +166,7 @@ fun VoiceCallOverlay(
                             style = MaterialTheme.typography.titleLargeEmphasized
                         )
                         Text(
-                            text = "Opus 48kHz / Oboe · $timerText",
+                            text = "Opus 48kHz VoIP · $timerText",
                             style = MaterialTheme.typography.labelMedium,
                             color = LibreChatPalette.OnlineMint
                         )
@@ -183,17 +189,30 @@ fun VoiceCallOverlay(
                             .heightIn(min = 200.dp, max = 380.dp)
                             .clickable { isFullscreenScreenShare = true }
                     ) {
-                        Box(
+                        BoxWithConstraints(
                             modifier = Modifier.fillMaxSize(),
                             contentAlignment = Alignment.Center
                         ) {
+                            val boxRatio = if (maxHeight > 0.dp) maxWidth / maxHeight else 1f
+                            val inlineModifier = if (videoRatio > boxRatio) {
+                                Modifier
+                                    .fillMaxWidth()
+                                    .aspectRatio(videoRatio)
+                            } else {
+                                Modifier
+                                    .heightIn(max = 380.dp)
+                                    .aspectRatio(videoRatio, matchHeightConstraintsFirst = true)
+                            }
                             ScreenShareSurface(
                                 screenShareDecoder = screenShareDecoder,
-                                modifier = Modifier
-                                    .heightIn(max = 380.dp)
-                                    .aspectRatio(videoRatio)
+                                modifier = inlineModifier
                             )
 
+                            val resLabel = if (videoSize.first > 0 && videoSize.second > 0) {
+                                " · ${videoSize.first}×${videoSize.second}"
+                            } else {
+                                ""
+                            }
                             Surface(
                                 shape = MaterialTheme.shapes.small,
                                 color = Color.Black.copy(alpha = 0.68f),
@@ -202,7 +221,7 @@ fun VoiceCallOverlay(
                                     .padding(10.dp)
                             ) {
                                 Text(
-                                    text = "LIVE SCREEN SHARE · H.264 QUIC",
+                                    text = "LIVE SCREEN SHARE$resLabel",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = LibreChatPalette.OnlineMint,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
@@ -251,7 +270,11 @@ fun VoiceCallOverlay(
                     items(callState.participants, key = { it.nodeId }) { participant ->
                         ParticipantStageCard(
                             participant = participant,
-                            localMicLevel = if (participant.nodeId == callState.localNodeId) callState.micLevel else 0f
+                            localMicLevel = if (participant.nodeId == callState.localNodeId && !callState.muted) {
+                                maxOf(liveLocalMicLevel, callState.micLevel)
+                            } else {
+                                0f
+                            }
                         )
                     }
                 }
@@ -355,16 +378,37 @@ private fun FullscreenScreenShareDialog(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Surface(
-                        shape = MaterialTheme.shapes.small,
-                        color = Color.Black.copy(alpha = 0.72f)
-                    ) {
-                        Text(
-                            text = "LIVE · ${callState.title} · $timerText",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = LibreChatPalette.OnlineMint,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                        )
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Surface(
+                            shape = MaterialTheme.shapes.small,
+                            color = Color.Black.copy(alpha = 0.72f)
+                        ) {
+                            Text(
+                                text = "LIVE · ${callState.title} · $timerText",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = LibreChatPalette.OnlineMint,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                        val remoteStatuses = callState.participants
+                            .filter { it.nodeId != callState.localNodeId && (it.muted || it.deafened) }
+                        if (remoteStatuses.isNotEmpty()) {
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                color = Color.Black.copy(alpha = 0.72f)
+                            ) {
+                                val summary = remoteStatuses.joinToString(" · ") { p ->
+                                    val tag = if (p.deafened) "Deafened" else "Muted"
+                                    "${p.displayName}: $tag"
+                                }
+                                Text(
+                                    text = summary,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = LibreChatPalette.WarningAmber,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         IconButton(
@@ -516,19 +560,29 @@ private fun CallToolbar(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ParticipantStageCard(
     participant: CallParticipantState,
     localMicLevel: Float,
 ) {
-    val activeScale = if (participant.speaking || localMicLevel > 0.04f) {
-        1.0f + (localMicLevel * 0.25f).coerceAtMost(0.14f)
+    val effectiveSpeaking = !participant.muted && !participant.deafened &&
+        (participant.speaking || localMicLevel > 0.015f)
+    val activeScale = if (effectiveSpeaking) {
+        1.0f + (localMicLevel.coerceAtLeast(0.18f) * 0.25f).coerceAtMost(0.14f)
     } else {
         1.0f
+    }
+    val cardBorder = when {
+        effectiveSpeaking -> BorderStroke(2.dp, LibreChatPalette.OnlineMint)
+        participant.deafened -> BorderStroke(1.5.dp, LibreChatPalette.WarningAmber.copy(alpha = 0.7f))
+        participant.muted -> BorderStroke(1.5.dp, LibreChatPalette.LiveCrimson.copy(alpha = 0.65f))
+        else -> null
     }
 
     Card(
         shape = MaterialTheme.shapes.extraLarge,
+        border = cardBorder,
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
         )
@@ -554,34 +608,79 @@ private fun ParticipantStageCard(
                 style = MaterialTheme.typography.titleMediumEmphasized,
                 maxLines = 1
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 Surface(
                     shape = MaterialTheme.shapes.small,
-                    color = if (participant.muted) LibreChatPalette.LiveCrimson.copy(alpha = 0.2f)
+                    color = if (participant.muted) LibreChatPalette.LiveCrimson.copy(alpha = 0.22f)
                     else MaterialTheme.colorScheme.surfaceContainerHighest
                 ) {
-                    Icon(
-                        imageVector = if (participant.muted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
-                        contentDescription = null,
-                        tint = if (participant.muted) LibreChatPalette.LiveCrimson else LibreChatPalette.OnlineMint,
-                        modifier = Modifier
-                            .padding(6.dp)
-                            .size(16.dp)
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (participant.muted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
+                            contentDescription = null,
+                            tint = if (participant.muted) LibreChatPalette.LiveCrimson else LibreChatPalette.OnlineMint,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = if (participant.muted) "Muted" else if (effectiveSpeaking) "Speaking" else "Live",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (participant.muted) LibreChatPalette.LiveCrimson else LibreChatPalette.OnlineMint
+                        )
+                    }
                 }
                 if (participant.deafened) {
                     Surface(
                         shape = MaterialTheme.shapes.small,
-                        color = LibreChatPalette.WarningAmber.copy(alpha = 0.22f)
+                        color = LibreChatPalette.WarningAmber.copy(alpha = 0.24f)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.HeadsetOff,
-                            contentDescription = "Deafened",
-                            tint = LibreChatPalette.WarningAmber,
-                            modifier = Modifier
-                                .padding(6.dp)
-                                .size(16.dp)
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.HeadsetOff,
+                                contentDescription = "Deafened",
+                                tint = LibreChatPalette.WarningAmber,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "Deaf",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = LibreChatPalette.WarningAmber
+                            )
+                        }
+                    }
+                }
+                if (participant.screenSharing) {
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.tertiaryContainer
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PresentToAll,
+                                contentDescription = "Sharing Screen",
+                                tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "Screen",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                        }
                     }
                 }
             }

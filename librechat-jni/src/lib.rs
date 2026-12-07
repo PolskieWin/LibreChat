@@ -1,7 +1,7 @@
 use std::sync::{Arc, Once, OnceLock};
 
-use jni::objects::{GlobalRef, JByteBuffer, JClass, JObject, JString, JValue};
-use jni::sys::jstring;
+use jni::objects::{GlobalRef, JByteBuffer, JClass, JObject, JShortArray, JString, JValue};
+use jni::sys::{jfloat, jint, jshort, jstring};
 use jni::{JNIEnv, JavaVM};
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -601,6 +601,56 @@ pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNativ
     _cls: JClass,
 ) -> jstring {
     jni_guard(&mut env, |_| Ok(get_engine()?.decline_incoming_call()))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNative_pushVoicePcmFrame(
+    env: JNIEnv,
+    _cls: JClass,
+    pcm_array: JShortArray,
+    length: jint,
+) -> jfloat {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Ok(eng) = get_engine() else {
+            return 0f32;
+        };
+        let n = (length.max(0) as usize).min(2048);
+        if n == 0 || pcm_array.is_null() {
+            return 0f32;
+        }
+        let mut buf = [0i16; 2048];
+        if env
+            .get_short_array_region(&pcm_array, 0, &mut buf[..n])
+            .is_err()
+        {
+            return 0f32;
+        }
+        eng.push_voice_pcm_frame(&buf[..n])
+    }))
+    .unwrap_or(0f32)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNative_popVoicePcmFrame(
+    env: JNIEnv,
+    _cls: JClass,
+    out_array: JShortArray,
+    length: jint,
+) -> jint {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let n = (length.max(0) as usize).min(2048);
+        if n == 0 || out_array.is_null() {
+            return 0;
+        }
+        let mut buf = [0i16; 2048];
+        let read = match get_engine() {
+            Ok(eng) => eng.pop_voice_pcm_frame(&mut buf[..n]),
+            Err(_) => 0,
+        };
+        let _ = env.set_short_array_region(&out_array, 0, &buf[..n] as &[jshort]);
+        read as jint
+    }))
+    .unwrap_or(0)
 }
 
 #[no_mangle]

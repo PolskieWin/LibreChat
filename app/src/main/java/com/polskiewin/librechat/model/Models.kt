@@ -129,6 +129,7 @@ data class CallStateSnapshot(
     @SerialName("participants") val participants: List<CallParticipantState> = emptyList(),
     @SerialName("started_at_ms") val startedAtMs: Long = 0L,
     @SerialName("mic_level") val micLevel: Float = 0f,
+    @SerialName("state_seq") val stateSeq: Long = 0L,
 )
 
 @Serializable

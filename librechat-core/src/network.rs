@@ -24,14 +24,21 @@ use crate::transfer::{
 };
 use crate::voice::VoiceEngine;
 use crate::wire::{
-    decode_datagram, decode_wire_frame, encode_datagram, encode_wire_frame, EncryptedChatEnvelope,
-    EphemeralDatagram, FileChunkRequest, ScreenSharePacket, SignedProfilePacket, WireFrame,
-    MAX_WIRE_FRAME_BYTES,
+    decode_datagram, decode_wire_frame, encode_datagram, encode_wire_frame, CallStatePacket,
+    EncryptedChatEnvelope, EphemeralDatagram, FileChunkRequest, ScreenSharePacket,
+    SignedProfilePacket, WireFrame, MAX_WIRE_FRAME_BYTES,
 };
 
 pub const LIBRECHAT_ALPN: &[u8] = b"polskiewin/librechat/1";
 const TICKET_PREFIX: &str = "LC1:";
 const PRESENCE_TIMEOUT_MS: i64 = 15_000;
+const UNI_TAG_WIRE: u8 = b'W';
+const UNI_TAG_DATAGRAM: u8 = b'D';
+const PRIO_CALL_CTRL: i32 = 10;
+const PRIO_VOICE: i32 = 8;
+const PRIO_DEFAULT: i32 = 0;
+const PRIO_SCREEN: i32 = -5;
+const DATAGRAM_HEALTH_TTL_MS: i64 = 4_500;
 
 pub type EventCallback = Arc<dyn Fn(String) + Send + Sync>;
 pub type ScreenFrameCallback = Arc<dyn Fn(&str, u32, u32, bool, i64, &[u8]) + Send + Sync>;
@@ -103,6 +110,7 @@ pub struct P2pNode {
     peer_addrs: Arc<RwLock<HashMap<String, EndpointAddr>>>,
     blocked_peers: Arc<RwLock<HashSet<String>>>,
     peer_heartbeats: Arc<RwLock<HashMap<String, i64>>>,
+    peer_datagram_pong_ms: Arc<RwLock<HashMap<String, i64>>>,
     remote_screen_seqs: Arc<RwLock<HashMap<(String, String), u64>>>,
     connect_lock: Arc<AsyncMutex<()>>,
     screen_tx: mpsc::Sender<ScreenTxJob>,
@@ -136,7 +144,7 @@ impl P2pNode {
             .into_iter()
             .collect();
 
-        let (screen_tx, screen_rx) = mpsc::channel::<ScreenTxJob>(6);
+        let (screen_tx, screen_rx) = mpsc::channel::<ScreenTxJob>(10);
 
         let node = Arc::new(Self {
             endpoint,
@@ -151,6 +159,7 @@ impl P2pNode {
             peer_addrs: Arc::new(RwLock::new(HashMap::new())),
             blocked_peers: Arc::new(RwLock::new(blocked)),
             peer_heartbeats: Arc::new(RwLock::new(HashMap::new())),
+            peer_datagram_pong_ms: Arc::new(RwLock::new(HashMap::new())),
             remote_screen_seqs: Arc::new(RwLock::new(HashMap::new())),
             connect_lock: Arc::new(AsyncMutex::new(())),
             screen_tx,
@@ -347,12 +356,22 @@ impl P2pNode {
         peer_node_id: &str,
         frame: &WireFrame,
     ) -> Result<()> {
+        self.send_wire_to_peer_prio(peer_node_id, frame, PRIO_DEFAULT)
+            .await
+    }
+
+    pub async fn send_wire_to_peer_prio(
+        self: &Arc<Self>,
+        peer_node_id: &str,
+        frame: &WireFrame,
+        priority: i32,
+    ) -> Result<()> {
         if self.is_blocked(peer_node_id) {
             return Err(LibreChatError::Auth("peer is blocked".into()));
         }
         let bytes = encode_wire_frame(frame)?;
         let conn = self.ensure_connection(peer_node_id).await?;
-        match send_framed_bi(&conn, &bytes).await {
+        match send_framed_bi_prio(&conn, &bytes, priority).await {
             Ok(()) => Ok(()),
             Err(first_err) => {
                 // Evict stale connection handle and retry once with a fresh QUIC connection.
@@ -366,7 +385,7 @@ impl P2pNode {
                     }
                 }
                 if let Ok(fresh) = self.ensure_connection(peer_node_id).await {
-                    send_framed_bi(&fresh, &bytes).await
+                    send_framed_bi_prio(&fresh, &bytes, priority).await
                 } else {
                     Err(first_err)
                 }
@@ -423,6 +442,18 @@ impl P2pNode {
             return;
         };
         let my_id = self.identity.node_id_hex();
+        let ts = now_ms();
+        let pkt = CallStatePacket {
+            call_id: st.call_id.clone(),
+            conversation_id: st.conversation_id.clone(),
+            sender_node_id: self.identity.ed25519_public(),
+            in_call: st.active,
+            muted: st.muted,
+            deafened: st.deafened,
+            screen_sharing: st.screen_sharing,
+            updated_at_ms: ts,
+        };
+        let wire_frame = WireFrame::CallStateSync(pkt);
         let dgram = EphemeralDatagram::CallStateSync {
             call_id: st.call_id,
             conversation_id: st.conversation_id,
@@ -431,24 +462,38 @@ impl P2pNode {
             muted: st.muted,
             deafened: st.deafened,
             screen_sharing: st.screen_sharing,
-            updated_at_ms: now_ms(),
+            updated_at_ms: ts,
         };
         for m in members {
             if m != my_id && !self.is_blocked(&m) {
                 let node = Arc::clone(self);
+                let wf = wire_frame.clone();
                 let dg = dgram.clone();
                 tokio::spawn(async move {
-                    let _ = node.send_datagram_or_dial(&m, &dg).await;
+                    let _ = node.send_datagram_to_peer(&m, &dg).await;
+                    let _ = node.send_wire_to_peer_prio(&m, &wf, PRIO_CALL_CTRL).await;
                 });
             }
         }
     }
 
-    pub async fn send_call_end_sync(&self, call_id: &str, conversation_id: &str) {
+    pub async fn send_call_end_sync(self: &Arc<Self>, call_id: &str, conversation_id: &str) {
         let Ok(members) = self.storage.list_conversation_members(conversation_id) else {
             return;
         };
         let my_id = self.identity.node_id_hex();
+        let ts = now_ms();
+        let pkt = CallStatePacket {
+            call_id: call_id.to_string(),
+            conversation_id: conversation_id.to_string(),
+            sender_node_id: self.identity.ed25519_public(),
+            in_call: false,
+            muted: true,
+            deafened: false,
+            screen_sharing: false,
+            updated_at_ms: ts,
+        };
+        let wire_frame = WireFrame::CallStateSync(pkt);
         let dgram = EphemeralDatagram::CallStateSync {
             call_id: call_id.to_string(),
             conversation_id: conversation_id.to_string(),
@@ -457,11 +502,12 @@ impl P2pNode {
             muted: true,
             deafened: false,
             screen_sharing: false,
-            updated_at_ms: now_ms(),
+            updated_at_ms: ts,
         };
         for m in members {
             if m != my_id && !self.is_blocked(&m) {
                 let _ = self.send_datagram_to_peer(&m, &dgram).await;
+                let _ = self.send_wire_to_peer_prio(&m, &wire_frame, PRIO_CALL_CTRL).await;
             }
         }
     }
@@ -502,7 +548,7 @@ impl P2pNode {
         match self.screen_tx.try_send(job) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(key_job)) if key_job.is_keyframe => {
-                let _ = tokio::time::timeout(Duration::from_millis(40), self.screen_tx.send(key_job)).await;
+                let _ = tokio::time::timeout(Duration::from_millis(60), self.screen_tx.send(key_job)).await;
             }
             Err(_) => {}
         }
@@ -535,7 +581,12 @@ impl P2pNode {
                         _ => continue,
                     },
                 };
-                if send_framed_bi(&conn, &job.encoded).await.is_err() {
+                // Pipeline frames asynchronously over low-priority QUIC uni-streams so RTT never caps FPS
+                // and voice/call-control frames retain strict congestion priority.
+                if send_uni_payload(&conn, UNI_TAG_WIRE, &job.encoded, PRIO_SCREEN, Duration::from_millis(1500))
+                    .await
+                    .is_err()
+                {
                     let mut map = self.connections.write();
                     if map.get(&m).is_some_and(|c| c.stable_id() == conn.stable_id()) {
                         map.remove(&m);
@@ -699,6 +750,7 @@ impl P2pNode {
         let conn_flush = conn.clone();
         tokio::spawn(async move {
             node_for_flush.flush_pending_deliveries_for_peer(&peer_flush, &conn_flush).await;
+            node_for_flush.send_active_call_state_on_conn(&peer_flush, &conn_flush).await;
         });
 
         let node_for_bi = Arc::clone(self);
@@ -706,6 +758,13 @@ impl P2pNode {
         let conn_bi = conn.clone();
         tokio::spawn(async move {
             node_for_bi.connection_bi_loop(peer_bi, conn_bi).await;
+        });
+
+        let node_for_uni = Arc::clone(self);
+        let peer_uni = peer_id_hex.clone();
+        let conn_uni = conn.clone();
+        tokio::spawn(async move {
+            node_for_uni.connection_uni_loop(peer_uni, conn_uni).await;
         });
 
         let node_for_dg = Arc::clone(self);
@@ -745,6 +804,45 @@ impl P2pNode {
                     let _ = self.storage.remove_outbound_tombstone(row_id);
                 }
             }
+        }
+    }
+
+    async fn send_active_call_state_on_conn(&self, peer_id_hex: &str, conn: &Connection) {
+        let st = self.voice.snapshot();
+        if !st.active {
+            return;
+        }
+        let Ok(members) = self.storage.list_conversation_members(&st.conversation_id) else {
+            return;
+        };
+        if !members.iter().any(|m| m == peer_id_hex) {
+            return;
+        }
+        let ts = now_ms();
+        if let Ok(wire_bytes) = encode_wire_frame(&WireFrame::CallStateSync(CallStatePacket {
+            call_id: st.call_id.clone(),
+            conversation_id: st.conversation_id.clone(),
+            sender_node_id: self.identity.ed25519_public(),
+            in_call: st.active,
+            muted: st.muted,
+            deafened: st.deafened,
+            screen_sharing: st.screen_sharing,
+            updated_at_ms: ts,
+        })) {
+            let _ = send_uni_payload(
+                conn,
+                UNI_TAG_WIRE,
+                &wire_bytes,
+                PRIO_CALL_CTRL,
+                Duration::from_millis(800),
+            )
+            .await;
+        }
+        if let Ok(ping) = encode_datagram(&EphemeralDatagram::CallDatagramPing {
+            sender_node_id: self.identity.ed25519_public(),
+            ts_ms: ts,
+        }) {
+            let _ = conn.send_datagram(Bytes::from(ping));
         }
     }
 
@@ -809,6 +907,44 @@ impl P2pNode {
         }
     }
 
+    async fn connection_uni_loop(self: Arc<Self>, peer_id_hex: String, conn: Connection) {
+        while self.running.load(Ordering::Acquire) {
+            if self.is_blocked(&peer_id_hex) {
+                break;
+            }
+            let Ok(mut recv) = conn.accept_uni().await else {
+                break;
+            };
+            let node = Arc::clone(&self);
+            let peer_id = peer_id_hex.clone();
+            let c_ref = conn.clone();
+            tokio::spawn(async move {
+                if node.is_blocked(&peer_id) {
+                    return;
+                }
+                let Ok(bytes) = recv.read_to_end(MAX_WIRE_FRAME_BYTES + 1).await else {
+                    return;
+                };
+                if bytes.len() < 2 {
+                    return;
+                }
+                match bytes[0] {
+                    UNI_TAG_WIRE => {
+                        if let Ok(frame) = decode_wire_frame(&bytes[1..]) {
+                            let _ = node.handle_wire_frame(&peer_id, frame).await;
+                        }
+                    }
+                    UNI_TAG_DATAGRAM => {
+                        if let Ok(dgram) = decode_datagram(&bytes[1..]) {
+                            node.handle_datagram(&peer_id, &c_ref, dgram);
+                        }
+                    }
+                    _ => {}
+                }
+            });
+        }
+    }
+
     async fn connection_datagram_loop(self: Arc<Self>, peer_id_hex: String, conn: Connection) {
         while self.running.load(Ordering::Acquire) {
             if self.is_blocked(&peer_id_hex) {
@@ -823,7 +959,7 @@ impl P2pNode {
             let Ok(dgram) = decode_datagram(&bytes) else {
                 continue;
             };
-            self.handle_datagram(&peer_id_hex, dgram);
+            self.handle_datagram(&peer_id_hex, &conn, dgram);
         }
     }
 
@@ -910,8 +1046,13 @@ impl P2pNode {
     async fn voice_tx_loop(self: Arc<Self>) {
         let mut interval = tokio::time::interval(Duration::from_millis(20));
         let mut last_dial_ms: HashMap<String, i64> = HashMap::new();
+        let mut last_sync_ms: i64 = 0;
+        let notify = Arc::clone(self.voice.tx_notify());
         while self.running.load(Ordering::Acquire) {
-            interval.tick().await;
+            tokio::select! {
+                _ = interval.tick() => {}
+                _ = notify.notified() => {}
+            }
             let st = self.voice.snapshot();
             if !st.active {
                 continue;
@@ -939,9 +1080,66 @@ impl P2pNode {
                 }
             }
 
-            // Drain up to 4 frames per tick to avoid capture ring backlog under burst jitter.
+            // Periodic 1.5s reliable call state sync + UDP datagram health probe ensures mute/deafen
+            // and datagram availability recover automatically across reconnections and NAT changes.
+            if now - last_sync_ms >= 1_500 {
+                last_sync_ms = now;
+                if let Ok(sync_wire) = encode_wire_frame(&WireFrame::CallStateSync(CallStatePacket {
+                    call_id: st.call_id.clone(),
+                    conversation_id: st.conversation_id.clone(),
+                    sender_node_id: self.identity.ed25519_public(),
+                    in_call: st.active,
+                    muted: st.muted,
+                    deafened: st.deafened,
+                    screen_sharing: st.screen_sharing,
+                    updated_at_ms: now,
+                })) {
+                    let ping_bytes = encode_datagram(&EphemeralDatagram::CallDatagramPing {
+                        sender_node_id: self.identity.ed25519_public(),
+                        ts_ms: now,
+                    })
+                    .ok();
+                    for m in &members {
+                        if m == &my_id || self.is_blocked(m) {
+                            continue;
+                        }
+                        if let Some(conn) = self
+                            .connections
+                            .read()
+                            .get(m)
+                            .filter(|c| c.close_reason().is_none())
+                            .cloned()
+                        {
+                            if let Some(ref pb) = ping_bytes {
+                                let _ = conn.send_datagram(Bytes::from(pb.clone()));
+                            }
+                            let wire_clone = sync_wire.clone();
+                            let node = Arc::clone(&self);
+                            let peer_id = m.clone();
+                            tokio::spawn(async move {
+                                if send_uni_payload(
+                                    &conn,
+                                    UNI_TAG_WIRE,
+                                    &wire_clone,
+                                    PRIO_CALL_CTRL,
+                                    Duration::from_millis(800),
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    let mut map = node.connections.write();
+                                    if map.get(&peer_id).is_some_and(|c| c.stable_id() == conn.stable_id()) {
+                                        map.remove(&peer_id);
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+
             for _ in 0..4 {
-                let Some(opus_frame) = self.voice.poll_encoded_tx_frame() else {
+                let Some((opus_frame, speaking)) = self.voice.poll_tx_packet() else {
                     break;
                 };
                 let seq = self.voice_seq.fetch_add(1, Ordering::Relaxed);
@@ -952,12 +1150,61 @@ impl P2pNode {
                     seq,
                     muted: st.muted,
                     deafened: st.deafened,
+                    speaking,
                     opus_frame,
                 };
+                let Ok(encoded_dg) = encode_datagram(&dgram) else {
+                    continue;
+                };
+                let screen_active = st.screen_sharing || st.remote_screen_active;
                 for m in &members {
-                    if m != &my_id && !self.is_blocked(m) {
-                        let _ = self.send_datagram_to_peer(m, &dgram).await;
+                    if m == &my_id || self.is_blocked(m) {
+                        continue;
                     }
+                    let Some(conn) = self
+                        .connections
+                        .read()
+                        .get(m)
+                        .filter(|c| c.close_reason().is_none())
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    let dgram_healthy = !screen_active
+                        && self
+                            .peer_datagram_pong_ms
+                            .read()
+                            .get(m)
+                            .is_some_and(|ts| now - *ts <= DATAGRAM_HEALTH_TTL_MS)
+                        && conn
+                            .max_datagram_size()
+                            .is_some_and(|max| encoded_dg.len() <= max);
+
+                    if dgram_healthy && conn.send_datagram(Bytes::from(encoded_dg.clone())).is_ok() {
+                        continue;
+                    }
+                    // Fallback to high-priority QUIC uni-stream when datagrams are unproven, dropped,
+                    // or competing with screen-share congestion.
+                    let payload = encoded_dg.clone();
+                    let node = Arc::clone(&self);
+                    let peer_id = m.clone();
+                    tokio::spawn(async move {
+                        if send_uni_payload(
+                            &conn,
+                            UNI_TAG_DATAGRAM,
+                            &payload,
+                            PRIO_VOICE,
+                            Duration::from_millis(120),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            let mut map = node.connections.write();
+                            if map.get(&peer_id).is_some_and(|c| c.stable_id() == conn.stable_id()) {
+                                map.remove(&peer_id);
+                            }
+                        }
+                    });
                 }
             }
         }
@@ -1212,6 +1459,33 @@ impl P2pNode {
                 }
                 None
             }
+            WireFrame::CallStateSync(pkt) => {
+                if hex::encode(pkt.sender_node_id) != peer_id_hex {
+                    return None;
+                }
+                let name = self
+                    .storage
+                    .get_peer(peer_id_hex)
+                    .ok()
+                    .flatten()
+                    .map(|p| p.display_name)
+                    .unwrap_or_else(|| peer_id_hex[..8].to_string());
+                let (st, changed) = self.voice.apply_remote_call_sync(
+                    peer_id_hex,
+                    &name,
+                    &pkt.call_id,
+                    &pkt.conversation_id,
+                    pkt.in_call,
+                    pkt.muted,
+                    pkt.deafened,
+                    pkt.screen_sharing,
+                    pkt.updated_at_ms,
+                );
+                if changed {
+                    self.emit_call_state(&st);
+                }
+                None
+            }
         }
     }
 
@@ -1349,7 +1623,7 @@ impl P2pNode {
         }
     }
 
-    fn handle_datagram(&self, peer_id_hex: &str, dgram: EphemeralDatagram) {
+    fn handle_datagram(&self, peer_id_hex: &str, conn: &Connection, dgram: EphemeralDatagram) {
         if self.is_blocked(peer_id_hex) {
             return;
         }
@@ -1430,6 +1704,7 @@ impl P2pNode {
                 sender_node_id,
                 muted,
                 deafened,
+                speaking,
                 opus_frame,
                 ..
             } => {
@@ -1443,18 +1718,16 @@ impl P2pNode {
                     .flatten()
                     .map(|p| p.display_name)
                     .unwrap_or_else(|| peer_id_hex[..8].to_string());
-                let (st, changed) = self.voice.update_remote_participant(
+                let (st, changed) = self.voice.apply_remote_voice_activity(
                     peer_id_hex,
                     &name,
                     &call_id,
                     &conversation_id,
-                    true,
                     muted,
                     deafened,
-                    None,
-                    !muted && !opus_frame.is_empty(),
+                    speaking,
                 );
-                if !muted && !opus_frame.is_empty() {
+                if !muted && !deafened && !opus_frame.is_empty() {
                     self.voice.push_remote_opus_frame(&opus_frame);
                 }
                 if changed {
@@ -1469,7 +1742,7 @@ impl P2pNode {
                 muted,
                 deafened,
                 screen_sharing,
-                ..
+                updated_at_ms,
             } => {
                 if hex::encode(sender_node_id) != peer_id_hex {
                     return;
@@ -1481,7 +1754,7 @@ impl P2pNode {
                     .flatten()
                     .map(|p| p.display_name)
                     .unwrap_or_else(|| peer_id_hex[..8].to_string());
-                let (st, changed) = self.voice.update_remote_participant(
+                let (st, changed) = self.voice.apply_remote_call_sync(
                     peer_id_hex,
                     &name,
                     &call_id,
@@ -1489,12 +1762,34 @@ impl P2pNode {
                     in_call,
                     muted,
                     deafened,
-                    Some(screen_sharing),
-                    false,
+                    screen_sharing,
+                    updated_at_ms,
                 );
                 if changed {
                     self.emit_call_state(&st);
                 }
+            }
+            EphemeralDatagram::CallDatagramPing {
+                sender_node_id,
+                ts_ms,
+            } => {
+                if hex::encode(sender_node_id) != peer_id_hex {
+                    return;
+                }
+                if let Ok(pong) = encode_datagram(&EphemeralDatagram::CallDatagramPong {
+                    sender_node_id: self.identity.ed25519_public(),
+                    ts_ms,
+                }) {
+                    let _ = conn.send_datagram(Bytes::from(pong));
+                }
+            }
+            EphemeralDatagram::CallDatagramPong { sender_node_id, .. } => {
+                if hex::encode(sender_node_id) != peer_id_hex {
+                    return;
+                }
+                self.peer_datagram_pong_ms
+                    .write()
+                    .insert(peer_id_hex.to_string(), now_ms());
             }
         }
     }
@@ -1597,11 +1892,16 @@ pub fn normalize_presence_status(raw: &str) -> &'static str {
 }
 
 async fn send_framed_bi(conn: &Connection, bytes: &[u8]) -> Result<()> {
+    send_framed_bi_prio(conn, bytes, PRIO_DEFAULT).await
+}
+
+async fn send_framed_bi_prio(conn: &Connection, bytes: &[u8], priority: i32) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (mut send, mut recv) = conn
             .open_bi()
             .await
             .map_err(|e| LibreChatError::Network(format!("open_bi failed: {e}")))?;
+        let _ = send.set_priority(priority);
         send.write_all(bytes)
             .await
             .map_err(|e| LibreChatError::Network(format!("stream write failed: {e}")))?;
@@ -1613,6 +1913,34 @@ async fn send_framed_bi(conn: &Connection, bytes: &[u8]) -> Result<()> {
     })
     .await
     .map_err(|_| LibreChatError::Network("wire delivery timed out".into()))?
+}
+
+async fn send_uni_payload(
+    conn: &Connection,
+    tag: u8,
+    bytes: &[u8],
+    priority: i32,
+    timeout: Duration,
+) -> Result<()> {
+    tokio::time::timeout(timeout, async {
+        let mut send = conn
+            .open_uni()
+            .await
+            .map_err(|e| LibreChatError::Network(format!("open_uni failed: {e}")))?;
+        let _ = send.set_priority(priority);
+        let tag_buf = [tag];
+        send.write_all(&tag_buf)
+            .await
+            .map_err(|e| LibreChatError::Network(format!("uni tag write failed: {e}")))?;
+        send.write_all(bytes)
+            .await
+            .map_err(|e| LibreChatError::Network(format!("uni payload write failed: {e}")))?;
+        send.finish()
+            .map_err(|e| LibreChatError::Network(format!("uni finish failed: {e}")))?;
+        Ok::<(), LibreChatError>(())
+    })
+    .await
+    .map_err(|_| LibreChatError::Network("uni stream timed out".into()))?
 }
 
 fn read_optional_media(path: &str, max_bytes: usize) -> Vec<u8> {

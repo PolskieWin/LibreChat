@@ -386,26 +386,92 @@ mod tests {
         assert_eq!(msgs[0].status, "pending");
         assert_eq!(msgs[1].status, "read");
 
-        // VoiceEngine keeps remote_screen_active strictly for remote peers & ignores VoiceOpus screen reset.
+        // VoiceEngine keeps remote_screen_active strictly for remote peers, protects mute/deaf
+        // from stale VoiceOpus overrides, maintains monotonic state_seq, and encodes/decodes PCM.
         let voice = crate::voice::VoiceEngine::new();
         let st = voice
             .start_call("call-1".into(), "conv-1".into(), "Test".into(), "me".into(), "Me".into())
             .unwrap();
         assert!(st.active);
+        let seq0 = st.state_seq;
+        assert!(seq0 > 0);
+
         let st_local = voice.set_local_screen_sharing("me", true);
         assert!(st_local.screen_sharing);
         assert!(!st_local.remote_screen_active);
+        assert!(st_local.state_seq > seq0);
 
-        let (st_remote_ss, changed_ss) = voice.update_remote_participant(
-            "peer-1", "Peer", "call-1", "conv-1", true, false, false, Some(true), false,
+        let (st_remote_sync, changed_sync) = voice.apply_remote_call_sync(
+            "peer-1", "Peer", "call-1", "conv-1", true, true, true, true, 5000,
         );
-        assert!(changed_ss);
-        assert!(st_remote_ss.remote_screen_active);
+        assert!(changed_sync);
+        assert!(st_remote_sync.remote_screen_active);
+        assert!(st_remote_sync.state_seq > st_local.state_seq);
+        let remote_p = st_remote_sync.participants.iter().find(|p| p.node_id == "peer-1").unwrap();
+        assert!(remote_p.muted && remote_p.deafened && remote_p.screen_sharing);
 
-        let (st_opus, _) = voice.update_remote_participant(
-            "peer-1", "Peer", "call-1", "conv-1", true, false, false, None, true,
+        // Older timestamp sync is ignored.
+        let (_, changed_old) = voice.apply_remote_call_sync(
+            "peer-1", "Peer", "call-1", "conv-1", true, false, false, false, 4000,
+        );
+        assert!(!changed_old);
+
+        // VoiceOpus activity must never clobber authoritative muted/deafened/screen_sharing state.
+        let (st_opus, _) = voice.apply_remote_voice_activity(
+            "peer-1", "Peer", "call-1", "conv-1", false, false, true,
         );
         assert!(st_opus.remote_screen_active);
+        let remote_after_opus = st_opus.participants.iter().find(|p| p.node_id == "peer-1").unwrap();
+        assert!(remote_after_opus.muted);
+        assert!(remote_after_opus.deafened);
+
+        // Real Opus PCM push -> TX packet -> RX push -> playout pop roundtrip (440 Hz sine wave).
+        let mut max_decoded_amp: u16 = 0;
+        for frame_idx in 0..3 {
+            let tone: Vec<i16> = (0..crate::voice::VOICE_FRAME_SAMPLES)
+                .map(|i| {
+                    let t = (frame_idx * crate::voice::VOICE_FRAME_SAMPLES + i) as f32 / 48_000.0;
+                    ((2.0 * std::f32::consts::PI * 440.0 * t).sin() * 12_000.0) as i16
+                })
+                .collect();
+            let rms = voice.push_local_pcm_and_encode(&tone);
+            assert!(rms > 0.1);
+            let (pkt, speaking) = voice.poll_tx_packet().unwrap();
+            assert!(speaking);
+            voice.push_remote_opus_frame(&pkt);
+            let mut played = vec![0i16; crate::voice::VOICE_FRAME_SAMPLES];
+            let popped = voice.pop_playout_pcm(&mut played);
+            assert_eq!(popped, crate::voice::VOICE_FRAME_SAMPLES);
+            if let Some(&pk) = played.iter().max_by_key(|s| s.unsigned_abs()) {
+                max_decoded_amp = max_decoded_amp.max(pk.unsigned_abs());
+            }
+        }
+        assert!(max_decoded_amp > 500, "expected audible Opus output, peak={max_decoded_amp}");
+
+        // Mute suppresses TX, Deafen suppresses both TX and RX playout.
+        let muted_st = voice.set_mute_deafen("me", true, false);
+        assert!(muted_st.muted);
+        assert_eq!(voice.push_local_pcm_and_encode(&vec![8000i16; crate::voice::VOICE_FRAME_SAMPLES]), 0.0);
+        assert!(voice.poll_tx_packet().is_none());
+        let deaf_st = voice.set_mute_deafen("me", true, true);
+        assert!(deaf_st.muted && deaf_st.deafened);
+        let mut silenced = vec![1234i16; crate::voice::VOICE_FRAME_SAMPLES];
+        assert_eq!(voice.pop_playout_pcm(&mut silenced), 0);
+        assert!(silenced.iter().all(|&s| s == 0));
+
+        // WireFrame::CallStateSync & CallDatagramPing roundtrip
+        let cs_wire = WireFrame::CallStateSync(crate::wire::CallStatePacket {
+            call_id: "call-1".into(),
+            conversation_id: "conv-1".into(),
+            sender_node_id: [7u8; 32],
+            in_call: true,
+            muted: true,
+            deafened: true,
+            screen_sharing: false,
+            updated_at_ms: 9999,
+        });
+        assert_eq!(decode_wire_frame(&encode_wire_frame(&cs_wire).unwrap()).unwrap(), cs_wire);
+
         voice.stop_call();
     }
 }

@@ -44,6 +44,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -82,7 +83,7 @@ class MainActivity : FragmentActivity() {
                 val ui by viewModel.ui.collectAsStateWithLifecycle()
                 val snackbarHostState = remember { SnackbarHostState() }
                 val uiScope = rememberCoroutineScope()
-                var showCallStage by remember { mutableStateOf(false) }
+                var showCallStage by rememberSaveable { mutableStateOf(false) }
                 var showSettings by remember { mutableStateOf(false) }
                 var inspectedPeerInChat by remember { mutableStateOf<PeerRecord?>(null) }
                 var pendingCallConversation by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -97,6 +98,8 @@ class MainActivity : FragmentActivity() {
                     if (micGranted && pending != null) {
                         viewModel.startVoiceCall(pending.first, pending.second)
                         showCallStage = true
+                    } else if (!micGranted && pending != null) {
+                        viewModel.reportError("Microphone permission is required for voice calls")
                     }
                 }
 

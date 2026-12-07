@@ -951,6 +951,14 @@ impl LibreChatEngine {
         self.voice.snapshot()
     }
 
+    pub fn push_voice_pcm_frame(&self, pcm: &[i16]) -> f32 {
+        self.voice.push_local_pcm_and_encode(pcm)
+    }
+
+    pub fn pop_voice_pcm_frame(&self, out_pcm: &mut [i16]) -> usize {
+        self.voice.pop_playout_pcm(out_pcm)
+    }
+
     pub fn shutdown(&self) {
         let _ = self.end_voice_call();
         if let Some(p2p) = self.p2p.write().take() {

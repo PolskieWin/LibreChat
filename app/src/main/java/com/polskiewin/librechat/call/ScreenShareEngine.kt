@@ -6,6 +6,7 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.projection.MediaProjection
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -24,15 +25,15 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Hardware-accelerated H.264/VP8 screen capture encoder (MediaProjection -> VirtualDisplay -> MediaCodec)
- * and remote screen frame decoder (NAL buffer -> MediaCodec -> Surface) with zero-drop fullscreen surface switching.
+ * Hardware-accelerated HD H.264/VP8 screen capture encoder (MediaProjection -> VirtualDisplay -> MediaCodec)
+ * and low-latency remote screen frame decoder (NAL buffer -> MediaCodec -> Surface).
  */
 class ScreenShareEncoder(
-    rawWidth: Int = 720,
-    rawHeight: Int = 1280,
+    rawWidth: Int = 1080,
+    rawHeight: Int = 1920,
     private val densityDpi: Int = 320,
-    private val fps: Int = 20,
-    private val bitrateBps: Int = 1_200_000,
+    private val fps: Int = 30,
+    private val bitrateBps: Int = 4_500_000,
     private val onEncodedFrame: (codec: String, w: Int, h: Int, isKeyframe: Boolean, ptsUs: Long, directBuf: ByteBuffer, len: Int) -> Unit,
     private val onStopped: () -> Unit,
 ) {
@@ -62,18 +63,11 @@ class ScreenShareEncoder(
         projectionCallback = cb
         mediaProjection.registerCallback(cb, Handler(Looper.getMainLooper()))
 
-        val encoder = createEncoderWithFallback()
+        val encoder = configureEncoderWithFallback()
         synchronized(codecLock) {
             codec = encoder
         }
 
-        val format = MediaFormat.createVideoFormat(activeMime, width, height).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
-            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-        }
-        encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         val surface = encoder.createInputSurface()
         inputSurface = surface
         encoder.start()
@@ -93,14 +87,15 @@ class ScreenShareEncoder(
 
         drainJob = scope.launch(Dispatchers.Default) {
             val info = MediaCodec.BufferInfo()
-            var directFrame = ByteBuffer.allocateDirect(1024 * 1024)
+            var directFrame = ByteBuffer.allocateDirect(2 * 1024 * 1024)
             var csdConfig: ByteArray? = null
-            var lastSyncRequestMs = System.currentTimeMillis()
-            var sentInitialSync = false
+            var startedAtMs = System.currentTimeMillis()
+            var lastSyncRequestMs = startedAtMs
+            var initialSyncCount = 0
 
             while (isActive && running.get()) {
                 val outIndex = try {
-                    encoder.dequeueOutputBuffer(info, 15_000L)
+                    encoder.dequeueOutputBuffer(info, 10_000L)
                 } catch (_: IllegalStateException) {
                     break
                 }
@@ -119,8 +114,8 @@ class ScreenShareEncoder(
                             val cfg = csdConfig
                             val prefixLen = if (isKeyframe && cfg != null) cfg.size else 0
                             val totalLen = prefixLen + info.size
-                            if (totalLen > directFrame.capacity() && totalLen <= 4 * 1024 * 1024) {
-                                directFrame = ByteBuffer.allocateDirect(totalLen + 65536)
+                            if (totalLen > directFrame.capacity() && totalLen <= 6 * 1024 * 1024) {
+                                directFrame = ByteBuffer.allocateDirect(totalLen + 131_072)
                             }
                             if (totalLen <= directFrame.capacity()) {
                                 directFrame.clear()
@@ -145,13 +140,66 @@ class ScreenShareEncoder(
                 }
 
                 val now = System.currentTimeMillis()
-                if ((!sentInitialSync && now - lastSyncRequestMs > 300L) || (now - lastSyncRequestMs > 2000L)) {
-                    sentInitialSync = true
+                val shouldInitialSync = (initialSyncCount == 0 && now - startedAtMs > 180L) ||
+                    (initialSyncCount == 1 && now - startedAtMs > 700L)
+                if (shouldInitialSync || (now - lastSyncRequestMs > 4_000L)) {
+                    if (shouldInitialSync) initialSyncCount++
                     lastSyncRequestMs = now
                     requestSyncFrame(encoder)
                 }
             }
         }
+    }
+
+    private fun buildFormat(mime: String, highProfile: Boolean, vbr: Boolean): MediaFormat {
+        return MediaFormat.createVideoFormat(mime, width, height).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+            runCatching { setInteger(MediaFormat.KEY_PRIORITY, 0) }
+            runCatching { setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L) }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runCatching { setInteger(MediaFormat.KEY_LOW_LATENCY, 1) }
+            }
+            if (vbr) {
+                runCatching {
+                    setInteger(
+                        MediaFormat.KEY_BITRATE_MODE,
+                        MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+                    )
+                }
+            }
+            if (highProfile && mime == MediaFormat.MIMETYPE_VIDEO_AVC) {
+                setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
+                setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel41)
+            }
+        }
+    }
+
+    private fun configureEncoderWithFallback(): MediaCodec {
+        val attempts = listOf(
+            Triple(MediaFormat.MIMETYPE_VIDEO_AVC, true, true),
+            Triple(MediaFormat.MIMETYPE_VIDEO_AVC, false, true),
+            Triple(MediaFormat.MIMETYPE_VIDEO_AVC, false, false),
+            Triple(MediaFormat.MIMETYPE_VIDEO_VP8, false, false),
+        )
+        var lastError: Throwable? = null
+        for ((mime, highProf, vbr) in attempts) {
+            var enc: MediaCodec? = null
+            try {
+                enc = MediaCodec.createEncoderByType(mime)
+                val fmt = buildFormat(mime, highProf, vbr)
+                enc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                activeMime = mime
+                codecTag = if (mime == MediaFormat.MIMETYPE_VIDEO_VP8) "vp8" else "h264"
+                return enc
+            } catch (t: Throwable) {
+                lastError = t
+                runCatching { enc?.release() }
+            }
+        }
+        throw IllegalStateException("No compatible video encoder available", lastError)
     }
 
     private fun requestSyncFrame(encoder: MediaCodec) {
@@ -160,18 +208,6 @@ class ScreenShareEncoder(
                 putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
             }
             encoder.setParameters(b)
-        }
-    }
-
-    private fun createEncoderWithFallback(): MediaCodec {
-        return try {
-            activeMime = MediaFormat.MIMETYPE_VIDEO_AVC
-            codecTag = "h264"
-            MediaCodec.createEncoderByType(activeMime)
-        } catch (_: Throwable) {
-            activeMime = MediaFormat.MIMETYPE_VIDEO_VP8
-            codecTag = "vp8"
-            MediaCodec.createEncoderByType(activeMime)
         }
     }
 
@@ -221,7 +257,7 @@ class ScreenShareDecoder {
     private var configuredH: Int = 0
     private var hasSeenKeyframe: Boolean = false
     private var latestKeyframe: QueuedFrame? = null
-    private val queue = LinkedBlockingQueue<QueuedFrame>(12)
+    private val queue = LinkedBlockingQueue<QueuedFrame>(16)
     private var workerJob: Job? = null
     private val running = AtomicBoolean(false)
 
@@ -253,7 +289,7 @@ class ScreenShareDecoder {
             workerJob = scope.launch(Dispatchers.Default) {
                 val info = MediaCodec.BufferInfo()
                 while (isActive && running.get()) {
-                    val frame = queue.poll(40, TimeUnit.MILLISECONDS)
+                    val frame = queue.poll(10, TimeUnit.MILLISECONDS)
                     if (frame != null) {
                         if (frame.width > 0 && frame.height > 0 &&
                             _videoSize.value != (frame.width to frame.height)
@@ -296,7 +332,6 @@ class ScreenShareDecoder {
         if (!running.get()) return
         if (queue.remainingCapacity() == 0) {
             val dropped = queue.poll()
-            // Preserve keyframes when dropping stale delta frames under congestion.
             if (dropped != null && dropped.isKeyframe && !isKeyframe) {
                 queue.offer(dropped)
                 return
@@ -318,7 +353,6 @@ class ScreenShareDecoder {
             }
             if (decoder == null || configuredMime != mime || configuredW != frame.width || configuredH != frame.height) {
                 if (!frame.isKeyframe) {
-                    // Wait for keyframe containing SPS/PPS before configuring hardware H.264 decoder.
                     return
                 }
                 if (!configureCodecLocked(surface, mime, frame.width, frame.height)) {
@@ -338,11 +372,13 @@ class ScreenShareDecoder {
                 if (inIdx >= 0) {
                     val inBuf = dec.getInputBuffer(inIdx)
                     if (inBuf != null) {
+                        if (frame.bytes.size > inBuf.capacity()) {
+                            return@runCatching false
+                        }
                         inBuf.clear()
-                        val toWrite = minOf(frame.bytes.size, inBuf.capacity())
-                        inBuf.put(frame.bytes, 0, toWrite)
+                        inBuf.put(frame.bytes)
                         val flags = if (frame.isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                        dec.queueInputBuffer(inIdx, 0, toWrite, frame.ptsUs, flags)
+                        dec.queueInputBuffer(inIdx, 0, frame.bytes.size, frame.ptsUs, flags)
                     }
                 }
                 true
@@ -374,7 +410,12 @@ class ScreenShareDecoder {
         releaseCodecLocked()
         return runCatching {
             val dec = MediaCodec.createDecoderByType(mime)
-            val fmt = MediaFormat.createVideoFormat(mime, width.coerceAtLeast(320), height.coerceAtLeast(240))
+            val fmt = MediaFormat.createVideoFormat(mime, width.coerceAtLeast(320), height.coerceAtLeast(240)).apply {
+                runCatching { setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2 * 1024 * 1024) }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    runCatching { setInteger(MediaFormat.KEY_LOW_LATENCY, 1) }
+                }
+            }
             dec.configure(fmt, surface, null, 0)
             dec.start()
             decoder = dec

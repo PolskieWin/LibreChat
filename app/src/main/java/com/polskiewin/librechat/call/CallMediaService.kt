@@ -7,7 +7,9 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.projection.MediaProjectionManager
 import android.os.Binder
@@ -31,9 +33,11 @@ class CallMediaService : Service() {
     private val binder = LocalBinder()
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var encoder: ScreenShareEncoder? = null
+    private var voiceAudioEngine: VoiceAudioEngine? = null
     private var activeConversationId: String = ""
     private var audioConfigured = false
     private var savedAudioMode = AudioManager.MODE_NORMAL
+    private var audioFocusRequest: AudioFocusRequest? = null
     private var speakerEnabled = true
 
     override fun onBind(intent: Intent?): IBinder = binder
@@ -44,11 +48,15 @@ class CallMediaService : Service() {
                 activeConversationId = intent.getStringExtra(EXTRA_CONVERSATION_ID).orEmpty()
                 val title = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "Voice Call" }
                 speakerEnabled = intent.getBooleanExtra(EXTRA_SPEAKER_ON, true)
-                configureVoipAudio(enable = true, speakerOn = speakerEnabled)
+                // Promote microphone foreground service and configure VoIP audio mode BEFORE opening AudioRecord.
                 promoteForeground(
                     title = "In call: $title",
-                    withScreenShare = false
+                    withScreenShare = encoder != null
                 )
+                configureVoipAudio(enable = true, speakerOn = speakerEnabled)
+                if (voiceAudioEngine == null) {
+                    voiceAudioEngine = VoiceAudioEngine().also { it.start() }
+                }
             }
 
             ACTION_TOGGLE_SPEAKER -> {
@@ -69,7 +77,7 @@ class CallMediaService : Service() {
 
                 if (resultCode == Activity.RESULT_OK && resultData != null) {
                     promoteForeground(
-                        title = "Encrypted call & screen share active",
+                        title = "Encrypted call & HD screen share active",
                         withScreenShare = true
                     )
                     val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -79,20 +87,28 @@ class CallMediaService : Service() {
                         val dm = resources.displayMetrics
                         val dispW = dm.widthPixels.coerceAtLeast(320)
                         val dispH = dm.heightPixels.coerceAtLeast(320)
+                        val shortCap = minOf(minOf(dispW, dispH), 1080)
                         val (targetW, targetH) = if (dispW <= dispH) {
-                            val w = 720
-                            val h = ((w.toFloat() / dispW) * dispH).toInt().coerceIn(720, 1280)
-                            w to (h - (h % 16))
+                            val w = (shortCap - (shortCap % 16)).coerceAtLeast(320)
+                            val rawH = ((w.toLong() * dispH) / dispW).toInt().coerceAtMost(2400)
+                            val h = (rawH - (rawH % 16)).coerceAtLeast(320)
+                            w to h
                         } else {
-                            val h = 720
-                            val w = ((h.toFloat() / dispH) * dispW).toInt().coerceIn(720, 1280)
-                            (w - (w % 16)) to h
+                            val h = (shortCap - (shortCap % 16)).coerceAtLeast(320)
+                            val rawW = ((h.toLong() * dispW) / dispH).toInt().coerceAtMost(2400)
+                            val w = (rawW - (rawW % 16)).coerceAtLeast(320)
+                            w to h
                         }
+                        val targetBitrate = ((targetW.toLong() * targetH * 22L) / 10L)
+                            .coerceIn(2_500_000L, 6_000_000L)
+                            .toInt()
                         val conv = activeConversationId
                         encoder = ScreenShareEncoder(
                             rawWidth = targetW,
                             rawHeight = targetH,
                             densityDpi = dm.densityDpi,
+                            fps = 30,
+                            bitrateBps = targetBitrate,
                             onEncodedFrame = { codec, w, h, keyframe, ptsUs, buf, len ->
                                 LibreChatNative.sendScreenShareFrame(
                                     conv,
@@ -122,6 +138,8 @@ class CallMediaService : Service() {
 
             ACTION_STOP_ALL -> {
                 stopScreenShareOnly()
+                voiceAudioEngine?.stop()
+                voiceAudioEngine = null
                 configureVoipAudio(enable = false, speakerOn = false)
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -137,6 +155,18 @@ class CallMediaService : Service() {
                 if (!audioConfigured) {
                     savedAudioMode = am.mode
                     audioConfigured = true
+                }
+                if (audioFocusRequest == null) {
+                    val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                        .setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build()
+                        )
+                        .build()
+                    audioFocusRequest = req
+                    am.requestAudioFocus(req)
                 }
                 am.mode = AudioManager.MODE_IN_COMMUNICATION
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -165,6 +195,10 @@ class CallMediaService : Service() {
                     am.isSpeakerphoneOn = speakerOn
                 }
             } else if (audioConfigured) {
+                audioFocusRequest?.let { req ->
+                    runCatching { am.abandonAudioFocusRequest(req) }
+                }
+                audioFocusRequest = null
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     am.clearCommunicationDevice()
                 } else {
@@ -223,6 +257,8 @@ class CallMediaService : Service() {
     override fun onDestroy() {
         encoder?.stop()
         encoder = null
+        voiceAudioEngine?.stop()
+        voiceAudioEngine = null
         configureVoipAudio(enable = false, speakerOn = false)
         serviceScope.cancel()
         super.onDestroy()
