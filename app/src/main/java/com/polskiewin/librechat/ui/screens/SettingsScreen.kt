@@ -40,6 +40,7 @@ import androidx.compose.material3.MediumFlexibleTopAppBar
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -62,6 +63,8 @@ import com.polskiewin.librechat.ui.theme.LibreThemeManager
 fun SettingsScreen(
     localProfile: LocalProfile?,
     blockedPeers: List<BlockedPeerRecord>,
+    hideIp: Boolean,
+    onToggleHideIp: (Boolean) -> Unit,
     onUnblockPeer: (String) -> Unit,
     onBack: () -> Unit,
     onShowMessage: (String) -> Unit,
@@ -114,7 +117,7 @@ fun SettingsScreen(
                     )
                 },
                 subtitle = {
-                    Text("LibreCord JSON Themes & Sovereign Engine")
+                    Text("LibreChat Themes, Privacy & Sovereign Engine")
                 }
             )
         }
@@ -309,8 +312,45 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Icon(Icons.Rounded.Shield, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                        Text("LibreCord / LibreChat Engine", style = MaterialTheme.typography.titleMediumEmphasized)
+                        Text("Privacy & Network", style = MaterialTheme.typography.titleMediumEmphasized)
                     }
+                    Surface(
+                        shape = MaterialTheme.shapes.large,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "Hide IP Address",
+                                    style = MaterialTheme.typography.titleSmallEmphasized
+                                )
+                                Text(
+                                    text = "On by default. Routes QUIC peer traffic strictly over encrypted relays and strips direct IP addresses from tickets.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = hideIp,
+                                onCheckedChange = onToggleHideIp
+                            )
+                        }
+                    }
+                    Text(
+                        text = "LibreChat Engine",
+                        style = MaterialTheme.typography.titleSmallEmphasized
+                    )
                     Text(
                         text = "Transport: iroh QUIC P2P (polskiewin/librechat/1) · SQLite WAL · Opus 48kHz VoIP + AEC · MediaProjection H.264/VP8",
                         style = MaterialTheme.typography.bodySmall,

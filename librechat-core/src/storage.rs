@@ -310,6 +310,11 @@ impl Storage {
                 had_video INTEGER NOT NULL DEFAULT 0,
                 participant_count INTEGER NOT NULL DEFAULT 1
             );
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             ",
         )?;
 
@@ -955,6 +960,31 @@ impl Storage {
         Ok(())
     }
 
+    pub fn get_hide_ip(&self) -> Result<bool> {
+        let conn = self.conn.lock();
+        let val: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = 'hide_ip'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(match val.as_deref() {
+            Some("0") | Some("false") => false,
+            _ => true,
+        })
+    }
+
+    pub fn set_hide_ip(&self, enabled: bool) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('hide_ip', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![if enabled { "1" } else { "0" }],
+        )?;
+        Ok(())
+    }
+
     /// Return `(sender_node_id, conversation_id, kind, media_transfer_id)` for ownership checks.
     pub fn get_message_owner_info(
         &self,
@@ -965,6 +995,37 @@ impl Storage {
             "SELECT sender_node_id, conversation_id, kind, media_transfer_id FROM messages WHERE id = ?1",
             params![message_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// Return `(kind, body, Option<(local_path, file_name, mime_type)>)` for forwarding.
+    pub fn get_message_for_forward(
+        &self,
+        message_id: &str,
+    ) -> Result<Option<(String, String, Option<(String, String, String)>)>> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "
+            SELECT m.kind, m.body, ft.local_path, ft.file_name, ft.mime_type
+            FROM messages m
+            LEFT JOIN file_transfers ft ON ft.id = m.media_transfer_id
+            WHERE m.id = ?1
+            ",
+            params![message_id],
+            |r| {
+                let kind: String = r.get(0)?;
+                let body: String = r.get(1)?;
+                let path: Option<String> = r.get(2)?;
+                let fname: Option<String> = r.get(3)?;
+                let mime: Option<String> = r.get(4)?;
+                let media = match (path, fname, mime) {
+                    (Some(p), Some(f), Some(mt)) if !p.is_empty() => Some((p, f, mt)),
+                    _ => None,
+                };
+                Ok((kind, body, media))
+            },
         )
         .optional()
         .map_err(Into::into)

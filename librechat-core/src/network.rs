@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -7,10 +7,10 @@ use std::time::Duration;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use bytes::Bytes;
 use iroh::endpoint::{presets, Connection, QuicTransportConfig, SendStream, VarInt};
-use iroh::{Endpoint, EndpointAddr, EndpointId, PublicKey};
-use parking_lot::RwLock;
+use iroh::{Endpoint, EndpointAddr, EndpointId, PublicKey, TransportAddr};
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinSet;
 
 use crate::crypto::{
@@ -100,6 +100,32 @@ struct ScreenTxJob {
     encoded: Vec<u8>,
 }
 
+struct ScreenTxQueue {
+    jobs: Mutex<VecDeque<ScreenTxJob>>,
+    notify: Notify,
+}
+
+impl ScreenTxQueue {
+    fn new() -> Self {
+        Self {
+            jobs: Mutex::new(VecDeque::with_capacity(8)),
+            notify: Notify::new(),
+        }
+    }
+
+    async fn pop_next(&self, running: &AtomicBool) -> Option<ScreenTxJob> {
+        loop {
+            if !running.load(Ordering::Acquire) {
+                return None;
+            }
+            if let Some(job) = self.jobs.lock().pop_front() {
+                return Some(job);
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(250), self.notify.notified()).await;
+        }
+    }
+}
+
 pub struct P2pNode {
     endpoint: Endpoint,
     runtime: tokio::runtime::Handle,
@@ -116,7 +142,8 @@ pub struct P2pNode {
     peer_datagram_pong_ms: Arc<RwLock<HashMap<String, i64>>>,
     remote_screen_seqs: Arc<RwLock<HashMap<(String, String), u64>>>,
     connect_lock: Arc<AsyncMutex<()>>,
-    screen_tx: mpsc::Sender<ScreenTxJob>,
+    screen_queue: Arc<ScreenTxQueue>,
+    hide_ip: bool,
     running: Arc<AtomicBool>,
     voice_seq: AtomicU32,
     screen_seq: AtomicU64,
@@ -143,10 +170,18 @@ impl P2pNode {
             .datagram_send_buffer_size(2 * 1024 * 1024)
             .build();
 
-        let endpoint = Endpoint::builder(presets::N0)
+        let hide_ip = storage.get_hide_ip().unwrap_or(true);
+        let mut builder = Endpoint::builder(presets::N0)
             .secret_key(identity.iroh_secret_key())
             .alpns(vec![LIBRECHAT_ALPN.to_vec()])
-            .transport_config(transport_cfg)
+            .transport_config(transport_cfg);
+        if hide_ip {
+            builder = builder
+                .clear_ip_transports()
+                .addr_filter(iroh::address_lookup::AddrFilter::relay_only())
+                .relay_mode(iroh::RelayMode::Default);
+        }
+        let endpoint = builder
             .bind()
             .await
             .map_err(|e| LibreChatError::Network(format!("iroh bind failed: {e}")))?;
@@ -160,7 +195,7 @@ impl P2pNode {
             .into_iter()
             .collect();
 
-        let (screen_tx, screen_rx) = mpsc::channel::<ScreenTxJob>(10);
+        let screen_queue = Arc::new(ScreenTxQueue::new());
 
         let node = Arc::new(Self {
             endpoint,
@@ -178,7 +213,8 @@ impl P2pNode {
             peer_datagram_pong_ms: Arc::new(RwLock::new(HashMap::new())),
             remote_screen_seqs: Arc::new(RwLock::new(HashMap::new())),
             connect_lock: Arc::new(AsyncMutex::new(())),
-            screen_tx,
+            screen_queue,
+            hide_ip,
             running: Arc::new(AtomicBool::new(true)),
             voice_seq: AtomicU32::new(0),
             screen_seq: AtomicU64::new(0),
@@ -196,7 +232,7 @@ impl P2pNode {
 
         let screen_node = Arc::clone(&node);
         tokio::spawn(async move {
-            screen_node.screen_tx_loop(screen_rx).await;
+            screen_node.screen_tx_loop().await;
         });
 
         let presence_node = Arc::clone(&node);
@@ -253,6 +289,7 @@ impl P2pNode {
 
     pub fn shutdown(&self) {
         self.running.store(false, Ordering::Release);
+        self.screen_queue.notify.notify_waiters();
         let conns: Vec<Connection> = self.connections.write().drain().map(|(_, c)| c).collect();
         for conn in conns {
             conn.close(0u32.into(), b"shutdown");
@@ -265,13 +302,23 @@ impl P2pNode {
     }
 
     pub fn build_my_ticket(&self, profile: &LocalProfile) -> Result<String> {
-        let addr = self.endpoint.addr();
+        let raw_addr = self.endpoint.addr();
+        let endpoint_addr = if self.hide_ip {
+            let relays: Vec<TransportAddr> = raw_addr
+                .relay_urls()
+                .cloned()
+                .map(TransportAddr::Relay)
+                .collect();
+            EndpointAddr::from_parts(raw_addr.id, relays)
+        } else {
+            raw_addr
+        };
         let ticket = PeerTicket {
             node_id: profile.node_id.clone(),
             x25519_pub: profile.x25519_pub.clone(),
             username: profile.username.clone(),
             display_name: profile.display_name.clone(),
-            endpoint_addr: addr,
+            endpoint_addr,
         };
         let raw = serde_json::to_vec(&ticket)?;
         Ok(format!("{TICKET_PREFIX}{}", B64.encode(raw)))
@@ -585,41 +632,10 @@ impl P2pNode {
         if !st.active || !st.screen_sharing {
             return Ok(());
         }
-        let seq = self.screen_seq.fetch_add(1, Ordering::Relaxed);
-        let frame = WireFrame::ScreenFrame(ScreenSharePacket {
-            call_id: st.call_id,
-            conversation_id: conversation_id.to_string(),
-            sender_node_id: self.identity.ed25519_public(),
-            seq,
-            width,
-            height,
-            codec,
-            is_keyframe,
-            timestamp_us,
-            nal_bytes,
-        });
-        let encoded = encode_wire_frame(&frame)?;
-        let job = ScreenTxJob {
-            conversation_id: conversation_id.to_string(),
-            is_keyframe,
-            encoded,
-        };
-        let _ = self.screen_tx.try_send(job);
-        Ok(())
-    }
-
-    pub async fn send_screen_frame(
-        &self,
-        conversation_id: &str,
-        codec: String,
-        width: u32,
-        height: u32,
-        is_keyframe: bool,
-        timestamp_us: i64,
-        nal_bytes: Vec<u8>,
-    ) -> Result<()> {
-        let st = self.voice.snapshot();
-        if !st.active || !st.screen_sharing {
+        // Hold queue lock across seq assignment + push so keyframes and P-frame deltas remain
+        // strictly ordered; skip excess trailing P-frames rather than corrupting reference chains.
+        let mut jobs = self.screen_queue.jobs.lock();
+        if !is_keyframe && jobs.len() >= 8 {
             return Ok(());
         }
         let seq = self.screen_seq.fetch_add(1, Ordering::Relaxed);
@@ -636,30 +652,51 @@ impl P2pNode {
             nal_bytes,
         });
         let encoded = encode_wire_frame(&frame)?;
-        let job = ScreenTxJob {
+        if is_keyframe {
+            jobs.clear();
+        }
+        jobs.push_back(ScreenTxJob {
             conversation_id: conversation_id.to_string(),
             is_keyframe,
             encoded,
-        };
-        match self.screen_tx.try_send(job) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(key_job)) if key_job.is_keyframe => {
-                let _ = tokio::time::timeout(Duration::from_millis(60), self.screen_tx.send(key_job)).await;
-            }
-            Err(_) => {}
-        }
+        });
+        drop(jobs);
+        self.screen_queue.notify.notify_one();
         Ok(())
     }
 
-    async fn screen_tx_loop(self: Arc<Self>, mut rx: mpsc::Receiver<ScreenTxJob>) {
-        while self.running.load(Ordering::Acquire) {
-            let Some(job) = rx.recv().await else {
-                break;
-            };
+    pub async fn send_screen_frame(
+        &self,
+        conversation_id: &str,
+        codec: String,
+        width: u32,
+        height: u32,
+        is_keyframe: bool,
+        timestamp_us: i64,
+        nal_bytes: Vec<u8>,
+    ) -> Result<()> {
+        self.enqueue_screen_frame_sync(
+            conversation_id,
+            codec,
+            width,
+            height,
+            is_keyframe,
+            timestamp_us,
+            nal_bytes,
+        )
+    }
+
+    async fn screen_tx_loop(self: Arc<Self>) {
+        while let Some(job) = self.screen_queue.pop_next(&self.running).await {
             let Ok(members) = self.storage.list_conversation_members(&job.conversation_id) else {
                 continue;
             };
             let my_id = self.identity.node_id_hex();
+            let timeout = if job.is_keyframe {
+                Duration::from_millis(4000)
+            } else {
+                Duration::from_millis(1500)
+            };
             for m in members {
                 if m == my_id || self.is_blocked(&m) {
                     continue;
@@ -677,11 +714,10 @@ impl P2pNode {
                         _ => continue,
                     },
                 };
-                // Pipeline frames asynchronously over low-priority QUIC uni-streams so RTT never caps FPS
-                // and voice/call-control frames retain strict congestion priority.
-                if send_uni_payload(&conn, UNI_TAG_WIRE, &job.encoded, PRIO_SCREEN, Duration::from_millis(1500))
+                if send_uni_payload(&conn, UNI_TAG_WIRE, &job.encoded, PRIO_SCREEN, timeout)
                     .await
                     .is_err()
+                    && conn.close_reason().is_some()
                 {
                     let mut map = self.connections.write();
                     if map.get(&m).is_some_and(|c| c.stable_id() == conn.stable_id()) {
@@ -1171,7 +1207,7 @@ impl P2pNode {
             {
                 let mut hb = self.peer_heartbeats.write();
                 for (peer_id, ts) in hb.iter() {
-                    if now - *ts > PRESENCE_TIMEOUT_MS {
+                    if now - *ts > PRESENCE_TIMEOUT_MS && !self.is_peer_online(peer_id) {
                         expired.push(peer_id.clone());
                     }
                 }
@@ -1620,7 +1656,9 @@ impl P2pNode {
                     let mut seqs = self.remote_screen_seqs.write();
                     let key = (peer_id_hex.to_string(), pkt.call_id.clone());
                     if let Some(&prev_seq) = seqs.get(&key) {
-                        if pkt.seq <= prev_seq && pkt.seq != 0 {
+                        let restarted = pkt.seq == 0
+                            || (pkt.is_keyframe && prev_seq.saturating_sub(pkt.seq) > 4);
+                        if !restarted && pkt.seq <= prev_seq {
                             return None;
                         }
                     }
@@ -1680,6 +1718,11 @@ impl P2pNode {
                     pkt.screen_sharing,
                     pkt.updated_at_ms,
                 );
+                if !pkt.screen_sharing {
+                    self.remote_screen_seqs
+                        .write()
+                        .remove(&(peer_id_hex.to_string(), pkt.call_id.clone()));
+                }
                 if changed {
                     self.emit_call_state(&st);
                 }
@@ -2122,9 +2165,25 @@ impl P2pNode {
             now_ms(),
         );
         let bytes = encode_datagram(&dgram)?;
-        conn.send_datagram(Bytes::from(bytes))
-            .map_err(|e| LibreChatError::Network(format!("presence datagram failed: {e}")))?;
-        Ok(())
+        let peer_id = hex::encode(conn.remote_id().as_bytes());
+        let now = now_ms();
+        let dgram_ok = self
+            .peer_datagram_pong_ms
+            .read()
+            .get(&peer_id)
+            .is_some_and(|ts| now - *ts <= DATAGRAM_HEALTH_TTL_MS)
+            && conn.max_datagram_size().is_some_and(|max| bytes.len() <= max);
+        if dgram_ok && conn.send_datagram(Bytes::from(bytes.clone())).is_ok() {
+            return Ok(());
+        }
+        send_uni_payload(
+            conn,
+            UNI_TAG_DATAGRAM,
+            &bytes,
+            PRIO_CALL_CTRL,
+            Duration::from_millis(800),
+        )
+        .await
     }
 
     fn persist_peer_media(&self, peer_id: &str, kind: &str, hash: &str, bytes: &[u8]) -> String {

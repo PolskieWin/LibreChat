@@ -201,6 +201,8 @@ class MainActivity : FragmentActivity() {
                                 SettingsScreen(
                                     localProfile = ui.localProfile,
                                     blockedPeers = ui.blockedPeers,
+                                    hideIp = ui.hideIp,
+                                    onToggleHideIp = viewModel::setHideIp,
                                     onUnblockPeer = viewModel::unblockPeer,
                                     onBack = { showSettings = false },
                                     onShowMessage = { msg ->
@@ -211,9 +213,9 @@ class MainActivity : FragmentActivity() {
 
                             else -> {
                                 val activeId = ui.activeConversationId
-                                val activeConv = ui.conversations.find { it.id == activeId }
 
-                                AnimatedContent(targetState = activeConv, label = "rootNav") { conv ->
+                                AnimatedContent(targetState = activeId, label = "rootNav") { convId ->
+                                    val conv = ui.conversations.find { it.id == convId }
                                     if (conv != null) {
                                         val peer = ui.peers.find { it.nodeId == conv.peerNodeId }
                                         ChatConversationScreen(
@@ -221,6 +223,7 @@ class MainActivity : FragmentActivity() {
                                             peer = peer,
                                             myNodeId = ui.localProfile?.nodeId.orEmpty(),
                                             messages = ui.messages,
+                                            conversations = ui.conversations,
                                             replyingTo = ui.replyingTo,
                                             stagedUpload = ui.stagedUpload,
                                             transferSpeeds = ui.transferSpeeds,
@@ -233,6 +236,7 @@ class MainActivity : FragmentActivity() {
                                             onToggleReaction = { msgId, emoji ->
                                                 viewModel.toggleReaction(conv.id, msgId, emoji)
                                             },
+                                            onForwardMessage = viewModel::forwardMessage,
                                             onStageUploadFile = viewModel::stageUploadFile,
                                             onCancelStagedUpload = viewModel::cancelStagedUpload,
                                             onConfirmSendStagedFile = { caption ->

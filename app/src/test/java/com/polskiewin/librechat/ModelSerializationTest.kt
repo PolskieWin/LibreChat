@@ -67,6 +67,9 @@ class ModelSerializationTest {
     fun decodesBootAndMessageDefaults() {
         val boot = json.decodeFromString<AuthBootState>("""{"has_identity":false}""")
         assertEquals(false, boot.hasIdentity)
+        assertTrue(boot.hideIp)
+        val bootNoHide = json.decodeFromString<AuthBootState>("""{"has_identity":true,"hide_ip":false}""")
+        assertEquals(false, bootNoHide.hideIp)
 
         val msg = json.decodeFromString<MessageRecord>(
             """{"id":"m1","conversation_id":"dm:1:2","sender_node_id":"1","sender_name":"Bob","body":"hi"}"""

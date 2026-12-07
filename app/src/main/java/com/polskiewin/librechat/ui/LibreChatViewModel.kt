@@ -50,6 +50,7 @@ data class LibreChatUiState(
     val isUnlocked: Boolean = false,
     val localProfile: LocalProfile? = null,
     val endpointTicket: String = "",
+    val hideIp: Boolean = true,
     val peers: List<PeerRecord> = emptyList(),
     val blockedPeers: List<BlockedPeerRecord> = emptyList(),
     val conversations: List<ConversationSummary> = emptyList(),
@@ -109,6 +110,7 @@ class LibreChatViewModel(application: Application) : AndroidViewModel(applicatio
                         hasIdentity = boot.hasIdentity,
                         localProfile = boot.profile,
                         endpointTicket = boot.endpointTicket,
+                        hideIp = boot.hideIp,
                     )
                 }
             } else {
@@ -181,6 +183,7 @@ class LibreChatViewModel(application: Application) : AndroidViewModel(applicatio
                         isUnlocked = true,
                         localProfile = data.profile,
                         endpointTicket = data.endpointTicket,
+                        hideIp = data.hideIp,
                     )
                 }
                 refreshLists()
@@ -224,6 +227,7 @@ class LibreChatViewModel(application: Application) : AndroidViewModel(applicatio
                         isUnlocked = true,
                         localProfile = data.profile,
                         endpointTicket = data.endpointTicket,
+                        hideIp = data.hideIp,
                         statusBanner = "Identity restored from recovery phrase."
                     )
                 }
@@ -263,6 +267,7 @@ class LibreChatViewModel(application: Application) : AndroidViewModel(applicatio
                         isUnlocked = true,
                         localProfile = data.profile,
                         endpointTicket = data.endpointTicket,
+                        hideIp = data.hideIp,
                         statusBanner = "Backup imported and QUIC node online."
                     )
                 }
@@ -474,7 +479,15 @@ class LibreChatViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun openConversation(conversationId: String?) {
-        _ui.update { it.copy(activeConversationId = conversationId, replyingTo = null) }
+        val switched = _ui.value.activeConversationId != conversationId
+        _ui.update {
+            it.copy(
+                activeConversationId = conversationId,
+                messages = if (switched) emptyList() else it.messages,
+                stagedUpload = if (switched) null else it.stagedUpload,
+                replyingTo = null
+            )
+        }
         if (conversationId != null) {
             refreshMessages(conversationId)
             viewModelScope.launch(Dispatchers.IO) {
@@ -647,6 +660,55 @@ class LibreChatViewModel(application: Application) : AndroidViewModel(applicatio
                 _ui.update { it.copy(statusBanner = "Message deleted for you & peers") }
             } else {
                 _ui.update { it.copy(errorBanner = res.error ?: "Cannot delete message") }
+            }
+        }
+    }
+
+    fun forwardMessage(sourceMessageId: String, targetConversationId: String) {
+        viewModelScope.launch {
+            val targetName = _ui.value.conversations
+                .find { it.id == targetConversationId }
+                ?.title
+                ?: "selected chat"
+            val res = withContext(Dispatchers.IO) {
+                decodeResponse<MessageRecord>(
+                    LibreChatNative.forwardMessage(sourceMessageId, targetConversationId)
+                )
+            }
+            if (res.ok) {
+                refreshLists()
+                if (_ui.value.activeConversationId == targetConversationId) {
+                    refreshMessages(targetConversationId)
+                }
+                _ui.update { it.copy(statusBanner = "Forwarded message to $targetName") }
+            } else {
+                _ui.update { it.copy(errorBanner = res.error ?: "Failed to forward message") }
+            }
+        }
+    }
+
+    fun setHideIp(enabled: Boolean) {
+        viewModelScope.launch {
+            _ui.update { it.copy(busyMessage = "Updating IP privacy transport...") }
+            val res = withContext(Dispatchers.IO) {
+                decodeResponse<AuthBootState>(LibreChatNative.setHideIp(enabled))
+            }
+            if (res.ok && res.data != null) {
+                val boot = res.data
+                _ui.update {
+                    it.copy(
+                        busyMessage = null,
+                        hideIp = boot.hideIp,
+                        endpointTicket = boot.endpointTicket.ifBlank { it.endpointTicket },
+                        statusBanner = if (boot.hideIp) {
+                            "Hide IP enabled (relay-only mode active)"
+                        } else {
+                            "Hide IP disabled (direct + relay mode active)"
+                        }
+                    )
+                }
+            } else {
+                _ui.update { it.copy(busyMessage = null, errorBanner = res.error ?: "Failed to update Hide IP setting") }
             }
         }
     }

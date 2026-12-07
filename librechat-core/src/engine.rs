@@ -23,11 +23,17 @@ use crate::wire::{encode_wire_frame, EphemeralDatagram, WireFrame};
 
 const GROUP_INVITE_PREFIX: &str = "LCGRP1:";
 
+fn default_hide_ip() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthBootState {
     pub has_identity: bool,
     pub profile: Option<LocalProfile>,
     pub endpoint_ticket: String,
+    #[serde(default = "default_hide_ip")]
+    pub hide_ip: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,11 +101,26 @@ impl LibreChatEngine {
         let has_identity = self.storage.has_identity()?;
         let profile = self.storage.get_local_profile()?;
         let endpoint_ticket = self.get_my_endpoint_ticket().unwrap_or_default();
+        let hide_ip = self.storage.get_hide_ip()?;
         Ok(AuthBootState {
             has_identity,
             profile,
             endpoint_ticket,
+            hide_ip,
         })
+    }
+
+    pub fn get_hide_ip(&self) -> Result<bool> {
+        self.storage.get_hide_ip()
+    }
+
+    pub fn set_hide_ip(&self, enabled: bool) -> Result<AuthBootState> {
+        self.storage.set_hide_ip(enabled)?;
+        let maybe_identity = self.identity.read().clone();
+        if let Some(identity) = maybe_identity {
+            self.start_p2p(identity)?;
+        }
+        self.get_boot_state()
     }
 
     pub fn sign_up(
@@ -159,10 +180,12 @@ impl LibreChatEngine {
         )?);
         self.start_p2p(Arc::clone(&identity))?;
         let endpoint_ticket = self.get_my_endpoint_ticket().unwrap_or_default();
+        let hide_ip = self.storage.get_hide_ip()?;
         Ok(AuthBootState {
             has_identity: true,
             profile: Some(profile),
             endpoint_ticket,
+            hide_ip,
         })
     }
 
@@ -226,10 +249,12 @@ impl LibreChatEngine {
         self.storage.save_identity(&profile, &encrypted_blob)?;
         self.start_p2p(Arc::clone(&identity))?;
         let endpoint_ticket = self.get_my_endpoint_ticket().unwrap_or_default();
+        let hide_ip = self.storage.get_hide_ip()?;
         Ok(AuthBootState {
             has_identity: true,
             profile: Some(profile),
             endpoint_ticket,
+            hide_ip,
         })
     }
 
@@ -894,6 +919,38 @@ impl LibreChatEngine {
             .ok_or_else(|| LibreChatError::NotFound("file message missing".into()))
     }
 
+    pub fn forward_message(
+        &self,
+        source_message_id: &str,
+        target_conversation_id: &str,
+    ) -> Result<MessageRecord> {
+        let Some((kind, body, media)) = self.storage.get_message_for_forward(source_message_id)?
+        else {
+            return Err(LibreChatError::NotFound("source message not found".into()));
+        };
+        if kind == "deleted" || kind == "system" {
+            return Err(LibreChatError::InvalidInput(
+                "cannot forward deleted or system message".into(),
+            ));
+        }
+        if kind == "file" {
+            if let Some((local_path, file_name, mime_type)) = media {
+                if Path::new(&local_path).exists() {
+                    let default_body = format!("Sent file: {file_name}");
+                    let caption = if body == default_body { "" } else { body.as_str() };
+                    return self.send_file(
+                        target_conversation_id,
+                        &local_path,
+                        &file_name,
+                        &mime_type,
+                        caption,
+                    );
+                }
+            }
+        }
+        self.send_message(target_conversation_id, &body, None)
+    }
+
     pub fn resume_incomplete_transfers(&self) -> Result<()> {
         let p2p = self.require_p2p()?;
         let pending = self.storage.list_incomplete_recv_transfers()?;
@@ -1019,26 +1076,15 @@ impl LibreChatEngine {
         nal_bytes: Vec<u8>,
     ) -> Result<()> {
         let p2p = self.require_p2p()?;
-        if is_keyframe {
-            let conv = conversation_id.to_string();
-            let c = codec.to_string();
-            self.runtime.spawn(async move {
-                let _ = p2p
-                    .send_screen_frame(&conv, c, width, height, true, timestamp_us, nal_bytes)
-                    .await;
-            });
-            Ok(())
-        } else {
-            p2p.enqueue_screen_frame_sync(
-                conversation_id,
-                codec.to_string(),
-                width,
-                height,
-                false,
-                timestamp_us,
-                nal_bytes,
-            )
-        }
+        p2p.enqueue_screen_frame_sync(
+            conversation_id,
+            codec.to_string(),
+            width,
+            height,
+            is_keyframe,
+            timestamp_us,
+            nal_bytes,
+        )
     }
 
     pub fn decline_incoming_call(&self) -> CallStateSnapshot {
@@ -1146,7 +1192,8 @@ impl LibreChatEngine {
 
     fn start_p2p(&self, identity: Arc<SovereignIdentity>) -> Result<()> {
         *self.identity.write() = Some(Arc::clone(&identity));
-        if let Some(prev) = self.p2p.write().take() {
+        let prev = self.p2p.write().take();
+        if let Some(prev) = prev {
             prev.shutdown();
         }
         let media_dir = self.data_dir.join("media");

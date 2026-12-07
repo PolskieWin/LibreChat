@@ -547,4 +547,66 @@ mod tests {
 
         voice.stop_call();
     }
+
+    #[test]
+    fn hide_ip_defaults_on_strips_ticket_ips_and_forwards_messages() {
+        let dir = tempdir().unwrap();
+        let cb: crate::network::EventCallback = std::sync::Arc::new(|_| {});
+        let engine = crate::engine::LibreChatEngine::initialize(dir.path(), cb.clone()).unwrap();
+        assert!(engine.get_hide_ip().unwrap());
+
+        let su = engine
+            .sign_up("privacy", "Privacy User", "pass1234", "", "")
+            .unwrap();
+        let parsed = crate::network::P2pNode::parse_ticket(&su.endpoint_ticket).unwrap();
+        assert_eq!(parsed.endpoint_addr.ip_addrs().count(), 0);
+
+        let toggled_off = engine.set_hide_ip(false).unwrap();
+        assert!(!toggled_off.hide_ip);
+        assert!(!engine.get_hide_ip().unwrap());
+
+        let reopened = {
+            engine.shutdown();
+            crate::engine::LibreChatEngine::initialize(dir.path(), cb).unwrap()
+        };
+        assert!(!reopened.get_hide_ip().unwrap());
+        let unlocked = reopened.login_unlock("pass1234").unwrap();
+        assert!(!unlocked.hide_ip);
+
+        let toggled_on = reopened.set_hide_ip(true).unwrap();
+        assert!(toggled_on.hide_ip);
+        let parsed_hidden =
+            crate::network::P2pNode::parse_ticket(&toggled_on.endpoint_ticket).unwrap();
+        assert_eq!(parsed_hidden.endpoint_addr.ip_addrs().count(), 0);
+
+        let g1 = reopened.create_group("Source Room", "src", vec![]).unwrap();
+        let g2 = reopened.create_group("Target Room", "dst", vec![]).unwrap();
+        let sent_txt = reopened.send_message(&g1.id, "hello forward", None).unwrap();
+        let fwd_txt = reopened.forward_message(&sent_txt.id, &g2.id).unwrap();
+        assert_eq!(fwd_txt.conversation_id, g2.id);
+        assert_eq!(fwd_txt.body, "hello forward");
+        assert_eq!(fwd_txt.kind, "text");
+
+        let src_file = dir.path().join("sample.txt");
+        std::fs::write(&src_file, b"forwarded media payload").unwrap();
+        let sent_file = reopened
+            .send_file(
+                &g1.id,
+                src_file.to_string_lossy().as_ref(),
+                "sample.txt",
+                "text/plain",
+                "check this",
+            )
+            .unwrap();
+        let fwd_file = reopened.forward_message(&sent_file.id, &g2.id).unwrap();
+        assert_eq!(fwd_file.conversation_id, g2.id);
+        assert_eq!(fwd_file.kind, "file");
+        assert_eq!(fwd_file.body, "check this");
+        assert_ne!(fwd_file.media_transfer_id, sent_file.media_transfer_id);
+
+        reopened.delete_own_message(&g1.id, &sent_txt.id, true).unwrap();
+        assert!(reopened.forward_message(&sent_txt.id, &g2.id).is_err());
+
+        reopened.shutdown();
+    }
 }

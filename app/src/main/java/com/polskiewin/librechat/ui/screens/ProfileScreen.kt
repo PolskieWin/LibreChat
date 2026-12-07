@@ -9,6 +9,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -730,11 +732,21 @@ fun PeerProfileSheet(
                     }
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    AssistChip(onClick = {}, label = { Text("Joined $joinedStr") })
+                @OptIn(ExperimentalLayoutApi::class)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    AssistChip(onClick = {}, label = { Text("Joined $joinedStr", maxLines = 1, softWrap = false) })
                     AssistChip(
                         onClick = {},
-                        label = { Text(if (peer.isOnline) "QUIC Direct/Relay" else "Offline") }
+                        label = {
+                            Text(
+                                if (peer.isOnline) "QUIC Direct/Relay" else "Offline",
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
                     )
                     if (peer.friendStatus == "friends") {
                         AssistChip(
@@ -747,7 +759,7 @@ fun PeerProfileSheet(
                                     modifier = Modifier.size(16.dp)
                                 )
                             },
-                            label = { Text("Friend") }
+                            label = { Text("Friend", maxLines = 1, softWrap = false) }
                         )
                     }
                 }
@@ -843,7 +855,7 @@ fun PeerProfileSheet(
                     ) {
                         Icon(Icons.Rounded.ChatBubble, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
-                        Text("Open E2EE Chat")
+                        Text("Encrypted Chat", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                     OutlinedButton(
                         onClick = {
@@ -856,7 +868,7 @@ fun PeerProfileSheet(
                     ) {
                         Icon(Icons.Rounded.Block, contentDescription = null)
                         Spacer(Modifier.width(6.dp))
-                        Text(if (peer.isBlocked) "Unblock" else "Block")
+                        Text(if (peer.isBlocked) "Unblock" else "Block", maxLines = 1, softWrap = false)
                     }
                 }
             }

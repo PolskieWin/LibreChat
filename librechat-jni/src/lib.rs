@@ -761,6 +761,38 @@ pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNativ
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNative_getHideIp(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    jni_guard(&mut env, |_| get_engine()?.get_hide_ip())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNative_setHideIp(
+    mut env: JNIEnv,
+    _cls: JClass,
+    enabled: jni::sys::jboolean,
+) -> jstring {
+    jni_guard(&mut env, |_| get_engine()?.set_hide_ip(enabled != 0))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNative_forwardMessage(
+    mut env: JNIEnv,
+    _cls: JClass,
+    source_message_id: JString,
+    target_conversation_id: JString,
+) -> jstring {
+    jni_guard(&mut env, |env| {
+        let eng = get_engine()?;
+        let src = str_arg(env, &source_message_id)?;
+        let dst = str_arg(env, &target_conversation_id)?;
+        eng.forward_message(&src, &dst)
+    })
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNative_shutdownCore(
     _env: JNIEnv,
     _cls: JClass,

@@ -4,16 +4,22 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.StartOffset
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,6 +31,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
@@ -35,10 +42,13 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Forward
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.automirrored.rounded.Send
@@ -75,22 +85,29 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.launch
 import com.polskiewin.librechat.model.CallStateSnapshot
 import com.polskiewin.librechat.model.ConversationSummary
 import com.polskiewin.librechat.model.MessageRecord
@@ -115,6 +132,7 @@ fun ChatConversationScreen(
     peer: PeerRecord?,
     myNodeId: String,
     messages: List<MessageRecord>,
+    conversations: List<ConversationSummary>,
     replyingTo: MessageRecord?,
     stagedUpload: StagedLocalFile?,
     transferSpeeds: Map<String, TransferSpeedState>,
@@ -125,6 +143,7 @@ fun ChatConversationScreen(
     onTypingChanged: (Boolean) -> Unit,
     onSetReply: (MessageRecord?) -> Unit,
     onToggleReaction: (messageId: String, emoji: String) -> Unit,
+    onForwardMessage: (messageId: String, targetConversationId: String) -> Unit,
     onStageUploadFile: (Uri) -> Unit,
     onCancelStagedUpload: () -> Unit,
     onConfirmSendStagedFile: (caption: String) -> Unit,
@@ -135,12 +154,16 @@ fun ChatConversationScreen(
     onInspectPeer: (PeerRecord) -> Unit,
 ) {
     val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
+    val uiScope = rememberCoroutineScope()
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val listState = rememberLazyListState()
     var composerText by remember { mutableStateOf("") }
     var emojiMode by remember { mutableStateOf<String?>(null) }
     var actionTargetMessage by remember { mutableStateOf<MessageRecord?>(null) }
+    var forwardTargetMessage by remember { mutableStateOf<MessageRecord?>(null) }
     var deleteAttachmentToo by remember { mutableStateOf(true) }
+    val sendButtonScale = remember { Animatable(1f) }
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -214,13 +237,13 @@ fun ChatConversationScreen(
                                 ?: if (typingPeerIds.size == 1) "Peer" else "${typingPeerIds.size} people"
                             "$who is typing..."
                         }
-                        conversation.kind == "group" -> "${conversation.member_count_label()} · E2EE Fan-Out"
+                        conversation.kind == "group" -> "${conversation.member_count_label()} · Encrypted Group"
                         peer?.isBlocked == true -> "Blocked user"
                         peer != null -> buildString {
                             append(presenceStatusLabel(peer.presenceStatus))
                             if (peer.customStatus.isNotBlank()) append(" · ${peer.customStatus}")
                         }
-                        else -> "Offline-first SQLite · E2EE"
+                        else -> "Offline-first Encrypted"
                     }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -417,6 +440,17 @@ fun ChatConversationScreen(
                                 val text = composerText
                                 composerText = ""
                                 onTypingChanged(false)
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                uiScope.launch {
+                                    sendButtonScale.snapTo(1.22f)
+                                    sendButtonScale.animateTo(
+                                        1f,
+                                        spring(
+                                            dampingRatio = Spring.DampingRatioMediumBouncy,
+                                            stiffness = Spring.StiffnessMedium
+                                        )
+                                    )
+                                }
                                 if (stagedUpload != null) {
                                     onConfirmSendStagedFile(text)
                                 } else {
@@ -424,7 +458,12 @@ fun ChatConversationScreen(
                                 }
                             },
                             enabled = composerText.isNotBlank() || stagedUpload != null,
-                            modifier = Modifier.size(44.dp)
+                            modifier = Modifier
+                                .size(44.dp)
+                                .graphicsLayer {
+                                    scaleX = sendButtonScale.value
+                                    scaleY = sendButtonScale.value
+                                }
                         ) {
                             Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "Send")
                         }
@@ -450,7 +489,9 @@ fun ChatConversationScreen(
                     Surface(
                         shape = MaterialTheme.shapes.small,
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .animateItem()
                     ) {
                         Text(
                             text = "Blocked user message (hidden)",
@@ -472,7 +513,8 @@ fun ChatConversationScreen(
                         onLongPressMenu = {
                             deleteAttachmentToo = msg.mediaTransferId != null
                             actionTargetMessage = msg
-                        }
+                        },
+                        modifier = Modifier.animateItem()
                     )
                 }
             }
@@ -543,6 +585,19 @@ fun ChatConversationScreen(
                         Spacer(Modifier.width(8.dp))
                         Text("Add Reaction")
                     }
+                    if (targetMsg.kind != "call_log") {
+                        FilledTonalButton(
+                            onClick = {
+                                forwardTargetMessage = targetMsg
+                                actionTargetMessage = null
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.Forward, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Forward")
+                        }
+                    }
                     OutlinedButton(
                         onClick = {
                             copyToClipboard(context, "Message", targetMsg.body)
@@ -602,6 +657,119 @@ fun ChatConversationScreen(
                         Icon(Icons.Rounded.Block, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
                         Text("Block ${targetMsg.senderName}")
+                    }
+                }
+            }
+        }
+    }
+
+    val fwdMsg = forwardTargetMessage
+    if (fwdMsg != null) {
+        val sortedTargets = remember(conversations, conversation.id) {
+            conversations.sortedBy { if (it.id == conversation.id) 1 else 0 }
+        }
+        ModalBottomSheet(onDismissRequest = { forwardTargetMessage = null }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Forward Message",
+                    style = MaterialTheme.typography.titleLargeEmphasized
+                )
+                Text(
+                    text = fwdMsg.fileName?.takeIf { fwdMsg.mediaTransferId != null } ?: fwdMsg.body,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (sortedTargets.isEmpty()) {
+                    Text(
+                        text = "No conversations available",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 360.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        sortedTargets.forEach { targetConv ->
+                            Surface(
+                                shape = MaterialTheme.shapes.large,
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(MaterialTheme.shapes.large)
+                                    .clickable {
+                                        onForwardMessage(fwdMsg.id, targetConv.id)
+                                        forwardTargetMessage = null
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    if (targetConv.kind == "group") {
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = MaterialTheme.colorScheme.tertiaryContainer,
+                                            modifier = Modifier.size(38.dp)
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(
+                                                    Icons.Rounded.Group,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                                    modifier = Modifier.size(20.dp)
+                                                )
+                                            }
+                                        }
+                                    } else {
+                                        ExpressivePeerAvatar(
+                                            seed = targetConv.peerNodeId.ifBlank { targetConv.id },
+                                            displayName = targetConv.title,
+                                            avatarPath = "",
+                                            size = 38.dp,
+                                            presenceStatus = "online"
+                                        )
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = targetConv.title,
+                                            style = MaterialTheme.typography.titleSmallEmphasized,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = if (targetConv.id == conversation.id) {
+                                                "Current conversation"
+                                            } else if (targetConv.kind == "group") {
+                                                targetConv.member_count_label()
+                                            } else {
+                                                "Encrypted DM"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Icon(
+                                        Icons.AutoMirrored.Rounded.Send,
+                                        contentDescription = "Forward to ${targetConv.title}",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -668,7 +836,42 @@ private fun ExpressiveMessageBubble(
     onReact: (String) -> Unit,
     onOpenEmojiPicker: () -> Unit,
     onLongPressMenu: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
+    val haptics = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (isPressed) 0.94f else 1f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMedium
+        ),
+        label = "msgPressScale"
+    )
+    val holdBounce = remember { Animatable(1f) }
+    val isFreshMessage = remember(msg.id) {
+        System.currentTimeMillis() - msg.createdAtMs in 0L..4_000L
+    }
+    val entranceScale = remember(msg.id) { Animatable(if (isFreshMessage) 0.86f else 1f) }
+    val entranceAlpha = remember(msg.id) { Animatable(if (isFreshMessage) 0f else 1f) }
+
+    LaunchedEffect(msg.id) {
+        if (isFreshMessage) {
+            launch {
+                entranceAlpha.animateTo(1f, tween(durationMillis = 150))
+            }
+            entranceScale.animateTo(
+                1f,
+                spring(
+                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                    stiffness = Spring.StiffnessMediumLow
+                )
+            )
+        }
+    }
+
     val timeStr = remember(msg.createdAtMs) {
         SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(msg.createdAtMs))
     }
@@ -682,7 +885,7 @@ private fun ExpressiveMessageBubble(
 
     if (msg.kind == "deleted") {
         Column(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = modifier.fillMaxWidth(),
             horizontalAlignment = if (isMine) Alignment.End else Alignment.Start
         ) {
             Surface(
@@ -723,7 +926,15 @@ private fun ExpressiveMessageBubble(
     }
 
     Column(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .graphicsLayer {
+                val combinedScale = entranceScale.value * pressScale * holdBounce.value
+                scaleX = combinedScale
+                scaleY = combinedScale
+                alpha = entranceAlpha.value
+                transformOrigin = TransformOrigin(if (isMine) 0.92f else 0.08f, 0.85f)
+            },
         horizontalAlignment = if (isMine) Alignment.End else Alignment.Start
     ) {
         if (!isMine && !groupedAbove) {
@@ -742,9 +953,27 @@ private fun ExpressiveMessageBubble(
                 .widthIn(max = 310.dp)
                 .clip(bubbleShape)
                 .combinedClickable(
+                    interactionSource = interactionSource,
+                    indication = ripple(),
                     onClick = {},
-                    onDoubleClick = onReply,
-                    onLongClick = onLongPressMenu
+                    onDoubleClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onReply()
+                    },
+                    onLongClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        scope.launch {
+                            holdBounce.snapTo(1.06f)
+                            holdBounce.animateTo(
+                                1f,
+                                spring(
+                                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                                    stiffness = Spring.StiffnessLow
+                                )
+                            )
+                        }
+                        onLongPressMenu()
+                    }
                 )
         ) {
             Column(

@@ -109,6 +109,9 @@ object LibreChatNative {
     external fun sendFriendRequest(peerNodeId: String): String
     external fun respondFriendRequest(peerNodeId: String, accept: Boolean): String
     external fun removeFriend(peerNodeId: String): String
+    external fun getHideIp(): String
+    external fun setHideIp(enabled: Boolean): String
+    external fun forwardMessage(sourceMessageId: String, targetConversationId: String): String
 
     external fun shutdownCore()
 }

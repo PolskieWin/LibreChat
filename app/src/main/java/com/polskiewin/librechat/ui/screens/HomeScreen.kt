@@ -137,7 +137,7 @@ fun HomeScreen(
                     val friendsCount = ui.peers.count { it.friendStatus == "friends" && !it.isBlocked }
                     Text(
                         text = when (currentTab) {
-                            0 -> "${ui.conversations.size} encrypted threads"
+                            0 -> "${ui.conversations.size} encrypted thread" + if (ui.conversations.size == 1) "" else "s"
                             1 -> "$friendsCount friends · $onlineCount online"
                             else -> "@${ui.localProfile?.username ?: "sovereign"}"
                         }

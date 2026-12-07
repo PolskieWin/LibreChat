@@ -105,6 +105,7 @@ data class AuthBootState(
     @SerialName("has_identity") val hasIdentity: Boolean,
     @SerialName("profile") val profile: LocalProfile? = null,
     @SerialName("endpoint_ticket") val endpointTicket: String = "",
+    @SerialName("hide_ip") val hideIp: Boolean = true,
 )
 
 @Serializable

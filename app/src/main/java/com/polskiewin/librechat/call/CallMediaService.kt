@@ -1,6 +1,7 @@
 package com.polskiewin.librechat.call
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.Notification
 import android.app.PendingIntent
 import android.app.Service
@@ -81,52 +82,68 @@ class CallMediaService : Service() {
                         withScreenShare = true
                     )
                     val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                    val projection = mpm.getMediaProjection(resultCode, resultData)
+                    val projection = runCatching { mpm.getMediaProjection(resultCode, resultData) }.getOrNull()
                     if (projection != null) {
                         encoder?.stop()
                         val dm = resources.displayMetrics
                         val dispW = dm.widthPixels.coerceAtLeast(320)
                         val dispH = dm.heightPixels.coerceAtLeast(320)
-                        val shortCap = minOf(minOf(dispW, dispH), 960)
-                        val (targetW, targetH) = if (dispW <= dispH) {
-                            val w = (shortCap - (shortCap % 16)).coerceAtLeast(320)
-                            val rawH = ((w.toLong() * dispH) / dispW).toInt().coerceAtMost(2160)
-                            val h = (rawH - (rawH % 16)).coerceAtLeast(320)
-                            w to h
-                        } else {
-                            val h = (shortCap - (shortCap % 16)).coerceAtLeast(320)
-                            val rawW = ((h.toLong() * dispW) / dispH).toInt().coerceAtMost(2160)
-                            val w = (rawW - (rawW % 16)).coerceAtLeast(320)
-                            w to h
+                        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                        val memInfo = ActivityManager.MemoryInfo().also { info ->
+                            am?.getMemoryInfo(info)
                         }
-                        val targetBitrate = ((targetW.toLong() * targetH * 22L) / 10L)
-                            .coerceIn(2_500_000L, 5_500_000L)
-                            .toInt()
+                        val lowRamDevice = (am?.isLowRamDevice == true) ||
+                            (memInfo.totalMem in 1L until 4L * 1024L * 1024L * 1024L)
+                        val maxShortEdge = if (lowRamDevice) 544 else 720
+                        val maxLongEdge = if (lowRamDevice) 1200 else 1600
+                        val scale = minOf(
+                            1.0,
+                            maxShortEdge.toDouble() / minOf(dispW, dispH).toDouble(),
+                            maxLongEdge.toDouble() / maxOf(dispW, dispH).toDouble(),
+                        )
+                        val rawScaledW = (dispW * scale).toInt()
+                        val rawScaledH = (dispH * scale).toInt()
+                        val targetW = ((rawScaledW + 8) / 16 * 16).coerceAtLeast(320)
+                        val targetH = ((rawScaledH + 8) / 16 * 16).coerceAtLeast(320)
+                        val targetDpi = (dm.densityDpi * scale).toInt().coerceIn(120, dm.densityDpi)
+                        val targetFps = if (lowRamDevice) 20 else 24
+                        val targetBitrate = if (lowRamDevice) {
+                            1_400_000
+                        } else {
+                            ((targetW.toLong() * targetH * 18L) / 10L)
+                                .coerceIn(1_600_000L, 2_800_000L)
+                                .toInt()
+                        }
                         val conv = activeConversationId
-                        LibreChatNative.setScreenSharingState(true)
-                        encoder = ScreenShareEncoder(
-                            rawWidth = targetW,
-                            rawHeight = targetH,
-                            densityDpi = dm.densityDpi,
-                            fps = 30,
-                            bitrateBps = targetBitrate,
-                            onEncodedFrame = { codec, w, h, keyframe, ptsUs, buf, len ->
-                                LibreChatNative.sendScreenShareFrame(
-                                    conv,
-                                    codec,
-                                    w,
-                                    h,
-                                    keyframe,
-                                    ptsUs,
-                                    buf,
-                                    len
-                                )
-                            },
-                            onStopped = {
-                                stopScreenShareOnly()
+                        runCatching {
+                            LibreChatNative.setScreenSharingState(true)
+                            encoder = ScreenShareEncoder(
+                                rawWidth = targetW,
+                                rawHeight = targetH,
+                                densityDpi = targetDpi,
+                                fps = targetFps,
+                                bitrateBps = targetBitrate,
+                                onEncodedFrame = { codec, w, h, keyframe, ptsUs, buf, len ->
+                                    LibreChatNative.sendScreenShareFrame(
+                                        conv,
+                                        codec,
+                                        w,
+                                        h,
+                                        keyframe,
+                                        ptsUs,
+                                        buf,
+                                        len
+                                    )
+                                },
+                                onStopped = {
+                                    stopScreenShareOnly()
+                                }
+                            ).also {
+                                it.start(projection, serviceScope)
                             }
-                        ).also {
-                            it.start(projection, serviceScope)
+                        }.onFailure {
+                            runCatching { projection.stop() }
+                            stopScreenShareOnly()
                         }
                     }
                 }
