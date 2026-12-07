@@ -2,7 +2,7 @@ use rkyv::{Archive, Deserialize, Serialize};
 
 use crate::error::{LibreChatError, Result};
 
-/// Maximum single reliable QUIC control/message frame size (8 MiB, covers profile banners/avatars).
+/// Maximum single reliable QUIC control/message frame size (8 MiB, covers profile/server banners & avatars).
 pub const MAX_WIRE_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 /// Maximum unpersisted QUIC datagram payload (keep below conservative QUIC MTU).
@@ -21,6 +21,10 @@ pub enum WireFrame {
     DeleteMessage(SignedDeleteMessage),
     CallStateSync(CallStatePacket),
     FriendAction(SignedFriendAction),
+    ServerManifest(SignedServerManifest),
+    ServerJoinRequest(SignedServerJoinRequest),
+    ServerRoleUpdate(SignedServerRoleUpdate),
+    ServerSyncRequest(SignedServerSyncRequest),
 }
 
 /// Signed sovereign profile metadata exchanged directly between peers.
@@ -33,8 +37,18 @@ pub struct SignedProfilePacket {
     pub display_name: String,
     pub pronouns: String,
     pub bio: String,
+    pub accent_color: String,
+    pub platform: String,
     pub presence_status: String,
     pub custom_status: String,
+    pub active_game: String,
+    pub badges: Vec<String>,
+    pub show_hours_badge: bool,
+    pub active_hours_tenths: u64,
+    pub game_playtime_tag: String,
+    pub active_server_id: String,
+    pub server_tag: String,
+    pub server_tag_icon: String,
     pub joined_at_ms: i64,
     pub updated_at_ms: i64,
     pub avatar_blake3: String,
@@ -44,7 +58,7 @@ pub struct SignedProfilePacket {
     pub signature: [u8; 64],
 }
 
-/// End-to-end encrypted chat envelope (1-on-1 DM or sender-key / pairwise fan-out group message).
+/// End-to-end encrypted chat envelope (1-on-1 DM, group, or P2P server channel message).
 #[derive(Archive, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct EncryptedChatEnvelope {
     pub msg_id: String,
@@ -159,6 +173,81 @@ pub struct SignedFriendAction {
     pub signature: [u8; 64],
 }
 
+/// Channel descriptor inside a signed P2P server manifest.
+#[derive(Archive, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ServerChannelWire {
+    pub channel_id: String,
+    pub name: String,
+    pub topic: String,
+    pub kind: String,
+    pub position: u32,
+}
+
+/// Member descriptor inside a signed P2P server manifest.
+#[derive(Archive, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ServerMemberWire {
+    pub node_id: [u8; 32],
+    pub role: String,
+    pub joined_at_ms: i64,
+}
+
+/// Ed25519-signed multi-channel P2P Server manifest (with 4-character server tag, icon & banner).
+#[derive(Archive, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct SignedServerManifest {
+    pub server_id: String,
+    pub name: String,
+    pub description: String,
+    pub owner_node_id: [u8; 32],
+    pub owner_x25519_pub: [u8; 32],
+    pub server_tag: String,
+    pub tag_icon: String,
+    pub vanity_slug: String,
+    pub invite_token: String,
+    pub icon_blake3: String,
+    pub icon_bytes: Vec<u8>,
+    pub banner_blake3: String,
+    pub banner_bytes: Vec<u8>,
+    pub channels: Vec<ServerChannelWire>,
+    pub members: Vec<ServerMemberWire>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub signature: [u8; 64],
+}
+
+/// Ed25519-signed P2P server join request carrying the invite token.
+#[derive(Archive, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct SignedServerJoinRequest {
+    pub server_id: String,
+    pub invite_token: String,
+    pub joiner_node_id: [u8; 32],
+    pub joiner_x25519_pub: [u8; 32],
+    pub joiner_username: String,
+    pub joiner_display_name: String,
+    pub sent_at_ms: i64,
+    pub signature: [u8; 64],
+}
+
+/// Ed25519-signed member role change issued by server owner.
+#[derive(Archive, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct SignedServerRoleUpdate {
+    pub server_id: String,
+    pub owner_node_id: [u8; 32],
+    pub target_node_id: [u8; 32],
+    pub role: String,
+    pub updated_at_ms: i64,
+    pub signature: [u8; 64],
+}
+
+/// Ed25519-signed request for server manifest & channel history catch-up sync.
+#[derive(Archive, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct SignedServerSyncRequest {
+    pub server_id: String,
+    pub requester_node_id: [u8; 32],
+    pub requester_x25519_pub: [u8; 32],
+    pub since_ms: i64,
+    pub signature: [u8; 64],
+}
+
 /// Unpersisted real-time QUIC datagram (typing pulse, presence heartbeat, Opus voice, call state sync).
 #[derive(Archive, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum EphemeralDatagram {
@@ -172,6 +261,8 @@ pub enum EphemeralDatagram {
         sender_node_id: [u8; 32],
         status: String,
         custom_status: String,
+        platform: String,
+        active_game: String,
         sent_at_ms: i64,
         signature: [u8; 64],
     },

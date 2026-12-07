@@ -21,6 +21,7 @@ import com.polskiewin.librechat.LibreChatApplication
 import com.polskiewin.librechat.MainActivity
 import com.polskiewin.librechat.R
 import com.polskiewin.librechat.nativebridge.LibreChatNative
+import com.polskiewin.librechat.util.AppFileLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -141,7 +142,8 @@ class CallMediaService : Service() {
                             ).also {
                                 it.start(projection, serviceScope)
                             }
-                        }.onFailure {
+                        }.onFailure { err ->
+                            AppFileLogger.e("CallService", "Screen share start failed", err)
                             runCatching { projection.stop() }
                             stopScreenShareOnly()
                         }

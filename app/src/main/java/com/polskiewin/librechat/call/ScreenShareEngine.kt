@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.Surface
+import com.polskiewin.librechat.util.AppFileLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -159,8 +160,9 @@ class ScreenShareEncoder(
                         requestSyncFrame(encoder)
                     }
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
                 // Prevent MediaCodec or OOM failures on constrained GPUs from crashing the service.
+                AppFileLogger.e("ScreenShare", "Encoder worker failed", t)
             }
         }
     }
@@ -316,7 +318,8 @@ class ScreenShareDecoder {
                             feedFrame(frame)
                         }
                         drainOutput(info)
-                    } catch (_: Throwable) {
+                    } catch (t: Throwable) {
+                        AppFileLogger.w("ScreenShare", "Decoder frame error; releasing codec", t)
                         synchronized(codecLock) {
                             releaseCodecLocked()
                         }

@@ -185,7 +185,7 @@ fun LibreChatTheme(
     ) {
         MaterialExpressiveTheme(
             colorScheme = colorScheme,
-            motionScheme = MotionScheme.expressive(),
+            motionScheme = if (themeSpec.reduceAnimations) MotionScheme.standard() else MotionScheme.expressive(),
             shapes = expressiveShapes,
             typography = expressiveTypography,
             content = content

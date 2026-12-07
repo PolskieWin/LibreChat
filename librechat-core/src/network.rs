@@ -15,7 +15,9 @@ use tokio::task::JoinSet;
 
 use crate::crypto::{
     now_ms, verify_delete_message, verify_envelope_signature, verify_friend_action,
-    verify_presence_heartbeat, verify_profile_packet, verify_read_receipt, SovereignIdentity,
+    verify_presence_heartbeat, verify_profile_packet, verify_read_receipt,
+    verify_server_join_request, verify_server_manifest, verify_server_role_update,
+    verify_server_sync_request, SovereignIdentity,
 };
 use crate::error::{LibreChatError, Result};
 use crate::storage::{LocalProfile, PeerRecord, Storage};
@@ -27,7 +29,8 @@ use crate::voice::VoiceEngine;
 use crate::wire::{
     decode_datagram, decode_wire_frame, encode_datagram, encode_wire_frame, CallStatePacket,
     EncryptedChatEnvelope, EphemeralDatagram, FileChunkRequest, ScreenSharePacket,
-    SignedProfilePacket, WireFrame, MAX_DATAGRAM_BYTES, MAX_WIRE_FRAME_BYTES,
+    SignedProfilePacket, SignedServerManifest, WireFrame, MAX_DATAGRAM_BYTES,
+    MAX_WIRE_FRAME_BYTES,
 };
 
 pub const LIBRECHAT_ALPN: &[u8] = b"polskiewin/librechat/1";
@@ -71,6 +74,17 @@ pub struct ReactionPayload {
     pub message_id: String,
     pub emoji: String,
     pub added: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerBackfillPayload {
+    pub msg_id: String,
+    pub channel_id: String,
+    pub sender_node_id: String,
+    pub reply_to_id: Option<String>,
+    pub body: String,
+    pub msg_kind: String,
+    pub timestamp_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -363,8 +377,18 @@ impl P2pNode {
             display_name: ticket.display_name.clone(),
             pronouns: String::new(),
             bio: String::new(),
+            accent_color: String::new(),
+            platform: String::new(),
             presence_status: "offline".to_string(),
             custom_status: String::new(),
+            active_game: String::new(),
+            badges: Vec::new(),
+            show_hours_badge: true,
+            active_hours_tenths: 0,
+            game_playtime_tag: String::new(),
+            active_server_id: String::new(),
+            server_tag: String::new(),
+            server_tag_icon: String::new(),
             avatar_path: String::new(),
             banner_path: String::new(),
             joined_at_ms: 0,
@@ -422,6 +446,19 @@ impl P2pNode {
     ) -> Result<()> {
         self.send_wire_to_peer_prio(peer_node_id, frame, PRIO_DEFAULT)
             .await
+    }
+
+    pub async fn send_wire_to_peer_and_reply(
+        self: &Arc<Self>,
+        peer_node_id: &str,
+        frame: &WireFrame,
+    ) -> Result<Option<WireFrame>> {
+        if self.is_blocked(peer_node_id) {
+            return Err(LibreChatError::Auth("peer is blocked".into()));
+        }
+        let bytes = encode_wire_frame(frame)?;
+        let conn = self.ensure_connection(peer_node_id).await?;
+        send_framed_bi_with_reply(&conn, &bytes, PRIO_DEFAULT).await
     }
 
     pub async fn send_wire_to_peer_prio(
@@ -1222,6 +1259,8 @@ impl P2pNode {
                             &peer_id,
                             "offline",
                             &peer.custom_status,
+                            &peer.platform,
+                            "",
                             peer.last_seen_ms,
                         );
                         self.emit_event(CoreEventDto {
@@ -1485,8 +1524,18 @@ impl P2pNode {
                     display_name: packet.display_name,
                     pronouns: packet.pronouns,
                     bio: packet.bio,
+                    accent_color: packet.accent_color,
+                    platform: packet.platform,
                     presence_status: status.clone(),
                     custom_status: packet.custom_status,
+                    active_game: packet.active_game,
+                    badges: packet.badges,
+                    show_hours_badge: packet.show_hours_badge,
+                    active_hours_tenths: packet.active_hours_tenths,
+                    game_playtime_tag: packet.game_playtime_tag,
+                    active_server_id: packet.active_server_id,
+                    server_tag: packet.server_tag,
+                    server_tag_icon: packet.server_tag_icon,
                     avatar_path,
                     banner_path,
                     joined_at_ms: packet.joined_at_ms,
@@ -1746,8 +1795,18 @@ impl P2pNode {
                     display_name: pkt.sender_display_name.clone(),
                     pronouns: String::new(),
                     bio: String::new(),
+                    accent_color: String::new(),
+                    platform: String::new(),
                     presence_status: "online".to_string(),
                     custom_status: String::new(),
+                    active_game: String::new(),
+                    badges: Vec::new(),
+                    show_hours_badge: true,
+                    active_hours_tenths: 0,
+                    game_playtime_tag: String::new(),
+                    active_server_id: String::new(),
+                    server_tag: String::new(),
+                    server_tag_icon: String::new(),
                     avatar_path: String::new(),
                     banner_path: String::new(),
                     joined_at_ms: pkt.sent_at_ms,
@@ -1806,6 +1865,187 @@ impl P2pNode {
                     });
                 }
                 None
+            }
+            WireFrame::ServerManifest(manifest) => {
+                if verify_server_manifest(&manifest).is_err() {
+                    return None;
+                }
+                let owner_hex = hex::encode(manifest.owner_node_id);
+                let is_known_member = owner_hex == peer_id_hex
+                    || manifest
+                        .members
+                        .iter()
+                        .any(|m| hex::encode(m.node_id) == peer_id_hex);
+                if !is_known_member {
+                    return None;
+                }
+                self.apply_signed_server_manifest(&manifest);
+                None
+            }
+            WireFrame::ServerJoinRequest(req) => {
+                if hex::encode(req.joiner_node_id) != peer_id_hex {
+                    return None;
+                }
+                if verify_server_join_request(&req).is_err() {
+                    return None;
+                }
+                let my_id = self.identity.node_id_hex();
+                let Ok(Some(srv)) = self.storage.get_server(&req.server_id, &my_id) else {
+                    return None;
+                };
+                if !srv.invite_token.is_empty() && srv.invite_token != req.invite_token {
+                    return None;
+                }
+                let joiner_stub = PeerRecord {
+                    node_id: peer_id_hex.to_string(),
+                    x25519_pub: hex::encode(req.joiner_x25519_pub),
+                    member_number: 0,
+                    username: req.joiner_username.clone(),
+                    display_name: req.joiner_display_name.clone(),
+                    pronouns: String::new(),
+                    bio: String::new(),
+                    accent_color: String::new(),
+                    platform: String::new(),
+                    presence_status: "online".to_string(),
+                    custom_status: String::new(),
+                    active_game: String::new(),
+                    badges: Vec::new(),
+                    show_hours_badge: true,
+                    active_hours_tenths: 0,
+                    game_playtime_tag: String::new(),
+                    active_server_id: String::new(),
+                    server_tag: String::new(),
+                    server_tag_icon: String::new(),
+                    avatar_path: String::new(),
+                    banner_path: String::new(),
+                    joined_at_ms: req.sent_at_ms,
+                    last_seen_ms: now_ms(),
+                    relay_url: String::new(),
+                    is_online: true,
+                    is_blocked: false,
+                    friend_status: "none".to_string(),
+                };
+                let _ = self.storage.upsert_peer(&joiner_stub);
+                let _ = self.storage.upsert_server_member(
+                    &req.server_id,
+                    peer_id_hex,
+                    "member",
+                    req.sent_at_ms,
+                );
+                let _ = self.storage.sync_server_channel_members(&req.server_id);
+
+                let reply_manifest = if srv.owner_node_id == my_id {
+                    self.build_and_persist_owned_manifest(&req.server_id)
+                } else {
+                    self.storage
+                        .get_server_manifest_blob(&req.server_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|b| decode_wire_frame(&b).ok())
+                        .and_then(|wf| match wf {
+                            WireFrame::ServerManifest(m) => Some(m),
+                            _ => None,
+                        })
+                };
+
+                if let Some(ref manifest) = reply_manifest {
+                    let node = Arc::clone(self);
+                    let m_clone = manifest.clone();
+                    let sid = req.server_id.clone();
+                    let joiner_id = peer_id_hex.to_string();
+                    let joiner_x25519 = req.joiner_x25519_pub;
+                    tokio::spawn(async move {
+                        node.broadcast_server_manifest(&sid, &m_clone, Some(&joiner_id))
+                            .await;
+                        node.backfill_server_history_to_peer(&sid, &joiner_id, joiner_x25519, 0)
+                            .await;
+                    });
+                }
+
+                self.emit_event(CoreEventDto {
+                    kind: "server_updated",
+                    conversation_id: &req.server_id,
+                    peer_node_id: peer_id_hex,
+                    sender_node_id: peer_id_hex,
+                    message_id: "",
+                    is_typing: false,
+                    transfer_id: "",
+                    bytes_transferred: 0,
+                    total_bytes: 0,
+                    status: "member_joined",
+                });
+                reply_manifest.map(WireFrame::ServerManifest)
+            }
+            WireFrame::ServerRoleUpdate(upd) => {
+                if verify_server_role_update(&upd).is_err() {
+                    return None;
+                }
+                let owner_hex = hex::encode(upd.owner_node_id);
+                if owner_hex != peer_id_hex {
+                    return None;
+                }
+                let my_id = self.identity.node_id_hex();
+                let Ok(Some(srv)) = self.storage.get_server(&upd.server_id, &my_id) else {
+                    return None;
+                };
+                if srv.owner_node_id != owner_hex {
+                    return None;
+                }
+                let norm_role = match upd.role.as_str() {
+                    "admin" | "moderator" | "member" => upd.role.as_str(),
+                    _ => return None,
+                };
+                let target_hex = hex::encode(upd.target_node_id);
+                if target_hex != srv.owner_node_id {
+                    let _ = self.storage.upsert_server_member(
+                        &upd.server_id,
+                        &target_hex,
+                        norm_role,
+                        upd.updated_at_ms,
+                    );
+                    let _ = self.storage.sync_server_channel_members(&upd.server_id);
+                    self.emit_event(CoreEventDto {
+                        kind: "server_updated",
+                        conversation_id: &upd.server_id,
+                        peer_node_id: &target_hex,
+                        sender_node_id: peer_id_hex,
+                        message_id: "",
+                        is_typing: false,
+                        transfer_id: "",
+                        bytes_transferred: 0,
+                        total_bytes: 0,
+                        status: norm_role,
+                    });
+                }
+                None
+            }
+            WireFrame::ServerSyncRequest(sync_req) => {
+                if hex::encode(sync_req.requester_node_id) != peer_id_hex {
+                    return None;
+                }
+                if verify_server_sync_request(&sync_req).is_err() {
+                    return None;
+                }
+                let Ok(Some(_)) = self
+                    .storage
+                    .get_server_member_role(&sync_req.server_id, peer_id_hex)
+                else {
+                    return None;
+                };
+                let node = Arc::clone(self);
+                let sid = sync_req.server_id.clone();
+                let req_id = peer_id_hex.to_string();
+                let req_x = sync_req.requester_x25519_pub;
+                let since_ms = sync_req.since_ms;
+                tokio::spawn(async move {
+                    node.backfill_server_history_to_peer(&sid, &req_id, req_x, since_ms)
+                        .await;
+                });
+                self.storage
+                    .get_server_manifest_blob(&sync_req.server_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|b| decode_wire_frame(&b).ok())
             }
         }
     }
@@ -1914,6 +2154,34 @@ impl P2pNode {
                     }
                 }
             }
+            "server_backfill" => {
+                if let Ok(item) = serde_json::from_slice::<ServerBackfillPayload>(plaintext) {
+                    let _ = self.storage.insert_message(
+                        &item.msg_id,
+                        &item.channel_id,
+                        &item.sender_node_id,
+                        item.reply_to_id.as_deref(),
+                        &item.body,
+                        &item.msg_kind,
+                        None,
+                        "delivered",
+                        item.timestamp_ms,
+                        false,
+                    );
+                    self.emit_event(CoreEventDto {
+                        kind: "message_received",
+                        conversation_id: &item.channel_id,
+                        peer_node_id: peer_id_hex,
+                        sender_node_id: &item.sender_node_id,
+                        message_id: &item.msg_id,
+                        is_typing: false,
+                        transfer_id: "",
+                        bytes_transferred: 0,
+                        total_bytes: 0,
+                        status: "delivered",
+                    });
+                }
+            }
             _ => {
                 let body = String::from_utf8_lossy(plaintext).into_owned();
                 let _ = self.storage.insert_message(
@@ -1975,6 +2243,8 @@ impl P2pNode {
                 sender_node_id,
                 status,
                 custom_status,
+                platform,
+                active_game,
                 sent_at_ms,
                 signature,
             } => {
@@ -1985,6 +2255,8 @@ impl P2pNode {
                     &sender_node_id,
                     &status,
                     &custom_status,
+                    &platform,
+                    &active_game,
                     sent_at_ms,
                     &signature,
                 )
@@ -2004,6 +2276,8 @@ impl P2pNode {
                     peer_id_hex,
                     normalized,
                     &custom_status,
+                    &platform,
+                    &active_game,
                     now_ms(),
                 );
                 self.emit_event(CoreEventDto {
@@ -2140,8 +2414,22 @@ impl P2pNode {
             display_name: profile.display_name,
             pronouns: profile.pronouns,
             bio: profile.bio,
+            accent_color: profile.accent_color,
+            platform: profile.platform,
             presence_status: profile.presence_status,
             custom_status: profile.custom_status,
+            active_game: profile.active_game,
+            badges: profile.badges,
+            show_hours_badge: profile.show_hours_badge,
+            active_hours_tenths: if profile.show_hours_badge {
+                profile.active_hours_tenths
+            } else {
+                0
+            },
+            game_playtime_tag: profile.game_playtime_tag,
+            active_server_id: profile.active_server_id,
+            server_tag: profile.server_tag,
+            server_tag_icon: profile.server_tag_icon,
             joined_at_ms: profile.joined_at_ms,
             updated_at_ms: profile.updated_at_ms,
             avatar_blake3,
@@ -2162,6 +2450,8 @@ impl P2pNode {
         let dgram = self.identity.sign_presence_heartbeat(
             profile.presence_status,
             profile.custom_status,
+            profile.platform,
+            profile.active_game,
             now_ms(),
         );
         let bytes = encode_datagram(&dgram)?;
@@ -2187,20 +2477,311 @@ impl P2pNode {
     }
 
     fn persist_peer_media(&self, peer_id: &str, kind: &str, hash: &str, bytes: &[u8]) -> String {
+        self.persist_scoped_media("peers", peer_id, kind, hash, bytes)
+    }
+
+    fn persist_server_media(&self, server_id: &str, kind: &str, hash: &str, bytes: &[u8]) -> String {
+        self.persist_scoped_media("servers", server_id, kind, hash, bytes)
+    }
+
+    fn persist_scoped_media(
+        &self,
+        scope: &str,
+        owner_id: &str,
+        kind: &str,
+        hash: &str,
+        bytes: &[u8],
+    ) -> String {
         if bytes.is_empty() || hash.is_empty() {
             return String::new();
         }
-        let dir = self.media_dir.join("peers");
+        let dir = self.media_dir.join(scope);
         if std::fs::create_dir_all(&dir).is_err() {
             return String::new();
         }
-        let short_id: String = peer_id.chars().take(12).collect();
+        let short_id: String = owner_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(16)
+            .collect();
         let short_hash: String = hash.chars().take(12).collect();
-        let path = dir.join(format!("{short_id}_{kind}_{short_hash}.img"));
+        let ext = if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            "webp"
+        } else {
+            "img"
+        };
+        let path = dir.join(format!("{short_id}_{kind}_{short_hash}.{ext}"));
         if !path.exists() && std::fs::write(&path, bytes).is_err() {
             return String::new();
         }
         path.to_string_lossy().into_owned()
+    }
+
+    pub fn apply_signed_server_manifest(&self, manifest: &SignedServerManifest) {
+        let owner_hex = hex::encode(manifest.owner_node_id);
+        let icon_path = self.persist_server_media(
+            &manifest.server_id,
+            "icon",
+            &manifest.icon_blake3,
+            &manifest.icon_bytes,
+        );
+        let banner_path = self.persist_server_media(
+            &manifest.server_id,
+            "banner",
+            &manifest.banner_blake3,
+            &manifest.banner_bytes,
+        );
+        let manifest_blob = encode_wire_frame(&WireFrame::ServerManifest(manifest.clone())).ok();
+        let _ = self.storage.upsert_server(
+            &manifest.server_id,
+            &manifest.name,
+            &manifest.description,
+            &owner_hex,
+            &manifest.server_tag,
+            &manifest.tag_icon,
+            &icon_path,
+            &banner_path,
+            &manifest.invite_token,
+            &manifest.vanity_slug,
+            manifest_blob.as_deref(),
+            manifest.created_at_ms,
+            manifest.updated_at_ms,
+        );
+
+        // Ensure owner exists in peers so channel E2EE fan-out works immediately.
+        if owner_hex != self.identity.node_id_hex() {
+            let owner_stub = PeerRecord {
+                node_id: owner_hex.clone(),
+                x25519_pub: hex::encode(manifest.owner_x25519_pub),
+                member_number: 0,
+                username: owner_hex.chars().take(8).collect(),
+                display_name: owner_hex.chars().take(8).collect(),
+                pronouns: String::new(),
+                bio: String::new(),
+                accent_color: String::new(),
+                platform: String::new(),
+                presence_status: "online".to_string(),
+                custom_status: String::new(),
+                active_game: String::new(),
+                badges: Vec::new(),
+                show_hours_badge: true,
+                active_hours_tenths: 0,
+                game_playtime_tag: String::new(),
+                active_server_id: String::new(),
+                server_tag: String::new(),
+                server_tag_icon: String::new(),
+                avatar_path: String::new(),
+                banner_path: String::new(),
+                joined_at_ms: manifest.created_at_ms,
+                last_seen_ms: now_ms(),
+                relay_url: String::new(),
+                is_online: true,
+                is_blocked: false,
+                friend_status: "none".to_string(),
+            };
+            let _ = self.storage.upsert_peer(&owner_stub);
+        }
+
+        for ch in &manifest.channels {
+            let _ = self.storage.upsert_server_channel(
+                &ch.channel_id,
+                &manifest.server_id,
+                &ch.name,
+                &ch.topic,
+                &ch.kind,
+                i64::from(ch.position),
+                &owner_hex,
+                manifest.updated_at_ms,
+            );
+        }
+        for mb in &manifest.members {
+            let _ = self.storage.upsert_server_member(
+                &manifest.server_id,
+                &hex::encode(mb.node_id),
+                &mb.role,
+                mb.joined_at_ms,
+            );
+        }
+        let _ = self.storage.sync_server_channel_members(&manifest.server_id);
+        self.emit_event(CoreEventDto {
+            kind: "server_updated",
+            conversation_id: &manifest.server_id,
+            peer_node_id: &owner_hex,
+            sender_node_id: &owner_hex,
+            message_id: "",
+            is_typing: false,
+            transfer_id: "",
+            bytes_transferred: 0,
+            total_bytes: 0,
+            status: "manifest_synced",
+        });
+    }
+
+    pub fn build_and_persist_owned_manifest(&self, server_id: &str) -> Option<SignedServerManifest> {
+        let my_id = self.identity.node_id_hex();
+        let srv = self.storage.get_server(server_id, &my_id).ok().flatten()?;
+        if srv.owner_node_id != my_id {
+            return None;
+        }
+        let icon_bytes = read_optional_media(&srv.icon_path, 512 * 1024);
+        let banner_bytes = read_optional_media(&srv.banner_path, 1024 * 1024);
+        let icon_blake3 = if icon_bytes.is_empty() {
+            String::new()
+        } else {
+            blake3::hash(&icon_bytes).to_hex().to_string()
+        };
+        let banner_blake3 = if banner_bytes.is_empty() {
+            String::new()
+        } else {
+            blake3::hash(&banner_bytes).to_hex().to_string()
+        };
+        let channels = srv
+            .channels
+            .iter()
+            .map(|c| crate::wire::ServerChannelWire {
+                channel_id: c.id.clone(),
+                name: c.name.clone(),
+                topic: c.topic.clone(),
+                kind: c.kind.clone(),
+                position: c.position.max(0) as u32,
+            })
+            .collect();
+        let members = srv
+            .members
+            .iter()
+            .filter_map(|m| {
+                hex_to_array32(&m.node_id)
+                    .ok()
+                    .map(|node_id| crate::wire::ServerMemberWire {
+                        node_id,
+                        role: m.role.clone(),
+                        joined_at_ms: m.joined_at_ms,
+                    })
+            })
+            .collect();
+        let signed = self.identity.sign_server_manifest(SignedServerManifest {
+            server_id: srv.id.clone(),
+            name: srv.name.clone(),
+            description: srv.description.clone(),
+            owner_node_id: self.identity.ed25519_public(),
+            owner_x25519_pub: self.identity.x25519_public(),
+            server_tag: srv.server_tag.clone(),
+            tag_icon: srv.tag_icon.clone(),
+            vanity_slug: srv.vanity_slug.clone(),
+            invite_token: srv.invite_token.clone(),
+            icon_blake3,
+            icon_bytes,
+            banner_blake3,
+            banner_bytes,
+            channels,
+            members,
+            created_at_ms: srv.created_at_ms,
+            updated_at_ms: srv.updated_at_ms,
+            signature: [0u8; 64],
+        });
+        if let Ok(blob) = encode_wire_frame(&WireFrame::ServerManifest(signed.clone())) {
+            let _ = self.storage.upsert_server(
+                &srv.id,
+                &srv.name,
+                &srv.description,
+                &srv.owner_node_id,
+                &srv.server_tag,
+                &srv.tag_icon,
+                &srv.icon_path,
+                &srv.banner_path,
+                &srv.invite_token,
+                &srv.vanity_slug,
+                Some(&blob),
+                srv.created_at_ms,
+                srv.updated_at_ms,
+            );
+        }
+        Some(signed)
+    }
+
+    pub async fn broadcast_server_manifest(
+        self: &Arc<Self>,
+        server_id: &str,
+        manifest: &SignedServerManifest,
+        skip_node_id: Option<&str>,
+    ) {
+        let Ok(members) = self.storage.list_server_member_ids(server_id) else {
+            return;
+        };
+        let my_id = self.identity.node_id_hex();
+        let frame = WireFrame::ServerManifest(manifest.clone());
+        let encoded = match encode_wire_frame(&frame) {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        let ts = now_ms();
+        for m in members {
+            if m == my_id || skip_node_id == Some(m.as_str()) || self.is_blocked(&m) {
+                continue;
+            }
+            if self.send_wire_to_peer(&m, &frame).await.is_err() {
+                let key = format!("srv_manifest:{server_id}");
+                let _ = self.storage.queue_outbound_frame(
+                    &m,
+                    &key,
+                    "",
+                    false,
+                    &encoded,
+                    ts,
+                );
+            }
+        }
+    }
+
+    async fn backfill_server_history_to_peer(
+        self: &Arc<Self>,
+        server_id: &str,
+        target_node_id: &str,
+        target_x25519: [u8; 32],
+        since_ms: i64,
+    ) {
+        let my_id = self.identity.node_id_hex();
+        let Ok(Some(srv)) = self.storage.get_server(server_id, &my_id) else {
+            return;
+        };
+        for ch in srv.channels {
+            if ch.kind != "server_text" {
+                continue;
+            }
+            let Ok(rows) = self.storage.list_channel_messages_since(&ch.id, since_ms, 50) else {
+                continue;
+            };
+            for (msg_id, channel_id, sender_id, reply_to_id, body, msg_kind, ts) in rows {
+                let payload = ServerBackfillPayload {
+                    msg_id: msg_id.clone(),
+                    channel_id: channel_id.clone(),
+                    sender_node_id: sender_id,
+                    reply_to_id,
+                    body,
+                    msg_kind,
+                    timestamp_ms: ts,
+                };
+                let Ok(pt) = serde_json::to_vec(&payload) else {
+                    continue;
+                };
+                let Ok(env) = self.identity.seal_pairwise_message(
+                    &target_x25519,
+                    format!("bf:{msg_id}"),
+                    channel_id,
+                    "server_text".to_string(),
+                    None,
+                    "server_backfill".to_string(),
+                    &pt,
+                    None,
+                    ts,
+                ) else {
+                    continue;
+                };
+                let _ = self
+                    .send_wire_to_peer(target_node_id, &WireFrame::ChatEnvelope(env))
+                    .await;
+            }
+        }
     }
 
     fn emit_event(&self, ev: CoreEventDto<'_>) {
@@ -2277,6 +2858,35 @@ async fn send_framed_bi_prio(conn: &Connection, bytes: &[u8], priority: i32) -> 
     })
     .await
     .map_err(|_| LibreChatError::Network("wire delivery timed out".into()))?
+}
+
+async fn send_framed_bi_with_reply(
+    conn: &Connection,
+    bytes: &[u8],
+    priority: i32,
+) -> Result<Option<WireFrame>> {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| LibreChatError::Network(format!("open_bi failed: {e}")))?;
+        let _ = send.set_priority(priority);
+        send.write_all(bytes)
+            .await
+            .map_err(|e| LibreChatError::Network(format!("stream write failed: {e}")))?;
+        send.finish()
+            .map_err(|e| LibreChatError::Network(format!("stream finish failed: {e}")))?;
+        let resp_bytes = recv
+            .read_to_end(MAX_WIRE_FRAME_BYTES)
+            .await
+            .map_err(|e| LibreChatError::Network(format!("reply read failed: {e}")))?;
+        if resp_bytes.is_empty() {
+            return Ok(None);
+        }
+        decode_wire_frame(&resp_bytes).map(Some)
+    })
+    .await
+    .map_err(|_| LibreChatError::Network("wire request timed out".into()))?
 }
 
 async fn send_uni_payload(

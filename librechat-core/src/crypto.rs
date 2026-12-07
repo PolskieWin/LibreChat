@@ -12,7 +12,8 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::error::{LibreChatError, Result};
 use crate::wire::{
     EncryptedChatEnvelope, EphemeralDatagram, SignedDeleteMessage, SignedFriendAction,
-    SignedGroupInvite, SignedProfilePacket, SignedReadReceipt,
+    SignedGroupInvite, SignedProfilePacket, SignedReadReceipt, SignedServerJoinRequest,
+    SignedServerManifest, SignedServerRoleUpdate, SignedServerSyncRequest,
 };
 
 const BACKUP_MAGIC: &str = "LCKEY1";
@@ -476,18 +477,101 @@ impl SovereignIdentity {
         &self,
         status: String,
         custom_status: String,
+        platform: String,
+        active_game: String,
         sent_at_ms: i64,
     ) -> EphemeralDatagram {
         let node = self.ed25519_public();
-        let digest = presence_digest(&node, &status, &custom_status, sent_at_ms);
+        let digest = presence_digest(
+            &node,
+            &status,
+            &custom_status,
+            &platform,
+            &active_game,
+            sent_at_ms,
+        );
         let sig = self.signing_key.sign(&digest).to_bytes();
         EphemeralDatagram::PresenceHeartbeat {
             sender_node_id: node,
             status,
             custom_status,
+            platform,
+            active_game,
             sent_at_ms,
             signature: sig,
         }
+    }
+
+    /// Sign a P2P server manifest as its sovereign owner.
+    pub fn sign_server_manifest(&self, mut manifest: SignedServerManifest) -> SignedServerManifest {
+        manifest.owner_node_id = self.ed25519_public();
+        manifest.owner_x25519_pub = self.x25519_public();
+        let digest = server_manifest_digest(&manifest);
+        manifest.signature = self.signing_key.sign(&digest).to_bytes();
+        manifest
+    }
+
+    /// Sign a P2P server join request carrying the invite token.
+    pub fn sign_server_join_request(
+        &self,
+        server_id: String,
+        invite_token: String,
+        joiner_username: String,
+        joiner_display_name: String,
+        sent_at_ms: i64,
+    ) -> SignedServerJoinRequest {
+        let mut pkt = SignedServerJoinRequest {
+            server_id,
+            invite_token,
+            joiner_node_id: self.ed25519_public(),
+            joiner_x25519_pub: self.x25519_public(),
+            joiner_username,
+            joiner_display_name,
+            sent_at_ms,
+            signature: [0u8; 64],
+        };
+        let digest = server_join_request_digest(&pkt);
+        pkt.signature = self.signing_key.sign(&digest).to_bytes();
+        pkt
+    }
+
+    /// Sign a P2P server role update as owner.
+    pub fn sign_server_role_update(
+        &self,
+        server_id: String,
+        target_node_id: [u8; 32],
+        role: String,
+        updated_at_ms: i64,
+    ) -> SignedServerRoleUpdate {
+        let mut pkt = SignedServerRoleUpdate {
+            server_id,
+            owner_node_id: self.ed25519_public(),
+            target_node_id,
+            role,
+            updated_at_ms,
+            signature: [0u8; 64],
+        };
+        let digest = server_role_update_digest(&pkt);
+        pkt.signature = self.signing_key.sign(&digest).to_bytes();
+        pkt
+    }
+
+    /// Sign a request to sync server manifest and missed channel messages.
+    pub fn sign_server_sync_request(
+        &self,
+        server_id: String,
+        since_ms: i64,
+    ) -> SignedServerSyncRequest {
+        let mut pkt = SignedServerSyncRequest {
+            server_id,
+            requester_node_id: self.ed25519_public(),
+            requester_x25519_pub: self.x25519_public(),
+            since_ms,
+            signature: [0u8; 64],
+        };
+        let digest = server_sync_request_digest(&pkt);
+        pkt.signature = self.signing_key.sign(&digest).to_bytes();
+        pkt
     }
 }
 
@@ -536,13 +620,22 @@ pub fn verify_presence_heartbeat(
     sender_node_id: &[u8; 32],
     status: &str,
     custom_status: &str,
+    platform: &str,
+    active_game: &str,
     sent_at_ms: i64,
     signature: &[u8; 64],
 ) -> Result<()> {
     let vk = VerifyingKey::from_bytes(sender_node_id)
         .map_err(|e| LibreChatError::Crypto(format!("invalid presence ed25519 pubkey: {e}")))?;
     let sig = Signature::from_bytes(signature);
-    let digest = presence_digest(sender_node_id, status, custom_status, sent_at_ms);
+    let digest = presence_digest(
+        sender_node_id,
+        status,
+        custom_status,
+        platform,
+        active_game,
+        sent_at_ms,
+    );
     vk.verify(&digest, &sig)
         .map_err(|_| LibreChatError::Crypto("presence heartbeat signature invalid".into()))
 }
@@ -555,6 +648,46 @@ pub fn verify_friend_action(pkt: &SignedFriendAction) -> Result<()> {
     let digest = friend_action_digest(pkt);
     vk.verify(&digest, &sig)
         .map_err(|_| LibreChatError::Crypto("friend action signature invalid".into()))
+}
+
+/// Verify Ed25519 owner signature of a `SignedServerManifest`.
+pub fn verify_server_manifest(manifest: &SignedServerManifest) -> Result<()> {
+    let vk = VerifyingKey::from_bytes(&manifest.owner_node_id)
+        .map_err(|e| LibreChatError::Crypto(format!("invalid server owner pubkey: {e}")))?;
+    let sig = Signature::from_bytes(&manifest.signature);
+    let digest = server_manifest_digest(manifest);
+    vk.verify(&digest, &sig)
+        .map_err(|_| LibreChatError::Crypto("server manifest signature invalid".into()))
+}
+
+/// Verify Ed25519 signature of a `SignedServerJoinRequest`.
+pub fn verify_server_join_request(pkt: &SignedServerJoinRequest) -> Result<()> {
+    let vk = VerifyingKey::from_bytes(&pkt.joiner_node_id)
+        .map_err(|e| LibreChatError::Crypto(format!("invalid joiner pubkey: {e}")))?;
+    let sig = Signature::from_bytes(&pkt.signature);
+    let digest = server_join_request_digest(pkt);
+    vk.verify(&digest, &sig)
+        .map_err(|_| LibreChatError::Crypto("server join request signature invalid".into()))
+}
+
+/// Verify Ed25519 signature of a `SignedServerRoleUpdate`.
+pub fn verify_server_role_update(pkt: &SignedServerRoleUpdate) -> Result<()> {
+    let vk = VerifyingKey::from_bytes(&pkt.owner_node_id)
+        .map_err(|e| LibreChatError::Crypto(format!("invalid owner pubkey: {e}")))?;
+    let sig = Signature::from_bytes(&pkt.signature);
+    let digest = server_role_update_digest(pkt);
+    vk.verify(&digest, &sig)
+        .map_err(|_| LibreChatError::Crypto("server role update signature invalid".into()))
+}
+
+/// Verify Ed25519 signature of a `SignedServerSyncRequest`.
+pub fn verify_server_sync_request(pkt: &SignedServerSyncRequest) -> Result<()> {
+    let vk = VerifyingKey::from_bytes(&pkt.requester_node_id)
+        .map_err(|e| LibreChatError::Crypto(format!("invalid requester pubkey: {e}")))?;
+    let sig = Signature::from_bytes(&pkt.signature);
+    let digest = server_sync_request_digest(pkt);
+    vk.verify(&digest, &sig)
+        .map_err(|_| LibreChatError::Crypto("server sync request signature invalid".into()))
 }
 
 /// Derive a 32-byte key from an ephemeral X25519 shared secret with transcript binding.
@@ -602,7 +735,7 @@ fn envelope_aad(msg_id: &str, conversation_id: &str, timestamp_ms: i64) -> Vec<u
 
 fn profile_signing_digest(p: &SignedProfilePacket) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    h.update(b"LibreChat/v1/SignedProfile");
+    h.update(b"LibreChat/v2/SignedProfile");
     h.update(&p.node_id);
     h.update(&p.x25519_pub);
     h.update(&p.member_number.to_le_bytes());
@@ -614,10 +747,31 @@ fn profile_signing_digest(p: &SignedProfilePacket) -> [u8; 32] {
     h.update(p.pronouns.as_bytes());
     h.update(&(p.bio.len() as u32).to_le_bytes());
     h.update(p.bio.as_bytes());
+    h.update(&(p.accent_color.len() as u32).to_le_bytes());
+    h.update(p.accent_color.as_bytes());
+    h.update(&(p.platform.len() as u32).to_le_bytes());
+    h.update(p.platform.as_bytes());
     h.update(&(p.presence_status.len() as u32).to_le_bytes());
     h.update(p.presence_status.as_bytes());
     h.update(&(p.custom_status.len() as u32).to_le_bytes());
     h.update(p.custom_status.as_bytes());
+    h.update(&(p.active_game.len() as u32).to_le_bytes());
+    h.update(p.active_game.as_bytes());
+    h.update(&(p.badges.len() as u32).to_le_bytes());
+    for badge in &p.badges {
+        h.update(&(badge.len() as u32).to_le_bytes());
+        h.update(badge.as_bytes());
+    }
+    h.update(&[u8::from(p.show_hours_badge)]);
+    h.update(&p.active_hours_tenths.to_le_bytes());
+    h.update(&(p.game_playtime_tag.len() as u32).to_le_bytes());
+    h.update(p.game_playtime_tag.as_bytes());
+    h.update(&(p.active_server_id.len() as u32).to_le_bytes());
+    h.update(p.active_server_id.as_bytes());
+    h.update(&(p.server_tag.len() as u32).to_le_bytes());
+    h.update(p.server_tag.as_bytes());
+    h.update(&(p.server_tag_icon.len() as u32).to_le_bytes());
+    h.update(p.server_tag_icon.as_bytes());
     h.update(&p.joined_at_ms.to_le_bytes());
     h.update(&p.updated_at_ms.to_le_bytes());
     h.update(p.avatar_blake3.as_bytes());
@@ -691,15 +845,21 @@ fn presence_digest(
     sender_node_id: &[u8; 32],
     status: &str,
     custom_status: &str,
+    platform: &str,
+    active_game: &str,
     sent_at_ms: i64,
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    h.update(b"LibreChat/v1/PresenceHeartbeat");
+    h.update(b"LibreChat/v2/PresenceHeartbeat");
     h.update(sender_node_id);
     h.update(&(status.len() as u32).to_le_bytes());
     h.update(status.as_bytes());
     h.update(&(custom_status.len() as u32).to_le_bytes());
     h.update(custom_status.as_bytes());
+    h.update(&(platform.len() as u32).to_le_bytes());
+    h.update(platform.as_bytes());
+    h.update(&(active_game.len() as u32).to_le_bytes());
+    h.update(active_game.as_bytes());
     h.update(&sent_at_ms.to_le_bytes());
     *h.finalize().as_bytes()
 }
@@ -718,6 +878,105 @@ fn friend_action_digest(f: &SignedFriendAction) -> [u8; 32] {
     h.update(f.action.as_bytes());
     h.update(&f.sent_at_ms.to_le_bytes());
     *h.finalize().as_bytes()
+}
+
+fn server_manifest_digest(m: &SignedServerManifest) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"LibreChat/v1/ServerManifest");
+    h.update(&m.owner_node_id);
+    h.update(&m.owner_x25519_pub);
+    h.update(&(m.server_id.len() as u32).to_le_bytes());
+    h.update(m.server_id.as_bytes());
+    h.update(&(m.name.len() as u32).to_le_bytes());
+    h.update(m.name.as_bytes());
+    h.update(&(m.description.len() as u32).to_le_bytes());
+    h.update(m.description.as_bytes());
+    h.update(&(m.server_tag.len() as u32).to_le_bytes());
+    h.update(m.server_tag.as_bytes());
+    h.update(&(m.tag_icon.len() as u32).to_le_bytes());
+    h.update(m.tag_icon.as_bytes());
+    h.update(&(m.vanity_slug.len() as u32).to_le_bytes());
+    h.update(m.vanity_slug.as_bytes());
+    h.update(&(m.invite_token.len() as u32).to_le_bytes());
+    h.update(m.invite_token.as_bytes());
+    h.update(m.icon_blake3.as_bytes());
+    h.update(&(m.icon_bytes.len() as u32).to_le_bytes());
+    h.update(&m.icon_bytes);
+    h.update(m.banner_blake3.as_bytes());
+    h.update(&(m.banner_bytes.len() as u32).to_le_bytes());
+    h.update(&m.banner_bytes);
+    h.update(&(m.channels.len() as u32).to_le_bytes());
+    for ch in &m.channels {
+        h.update(&(ch.channel_id.len() as u32).to_le_bytes());
+        h.update(ch.channel_id.as_bytes());
+        h.update(&(ch.name.len() as u32).to_le_bytes());
+        h.update(ch.name.as_bytes());
+        h.update(&(ch.topic.len() as u32).to_le_bytes());
+        h.update(ch.topic.as_bytes());
+        h.update(&(ch.kind.len() as u32).to_le_bytes());
+        h.update(ch.kind.as_bytes());
+        h.update(&ch.position.to_le_bytes());
+    }
+    h.update(&(m.members.len() as u32).to_le_bytes());
+    for mb in &m.members {
+        h.update(&mb.node_id);
+        h.update(&(mb.role.len() as u32).to_le_bytes());
+        h.update(mb.role.as_bytes());
+        h.update(&mb.joined_at_ms.to_le_bytes());
+    }
+    h.update(&m.created_at_ms.to_le_bytes());
+    h.update(&m.updated_at_ms.to_le_bytes());
+    *h.finalize().as_bytes()
+}
+
+fn server_join_request_digest(r: &SignedServerJoinRequest) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"LibreChat/v1/ServerJoinRequest");
+    h.update(&r.joiner_node_id);
+    h.update(&r.joiner_x25519_pub);
+    h.update(&(r.server_id.len() as u32).to_le_bytes());
+    h.update(r.server_id.as_bytes());
+    h.update(&(r.invite_token.len() as u32).to_le_bytes());
+    h.update(r.invite_token.as_bytes());
+    h.update(&(r.joiner_username.len() as u32).to_le_bytes());
+    h.update(r.joiner_username.as_bytes());
+    h.update(&(r.joiner_display_name.len() as u32).to_le_bytes());
+    h.update(r.joiner_display_name.as_bytes());
+    h.update(&r.sent_at_ms.to_le_bytes());
+    *h.finalize().as_bytes()
+}
+
+fn server_role_update_digest(u: &SignedServerRoleUpdate) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"LibreChat/v1/ServerRoleUpdate");
+    h.update(&u.owner_node_id);
+    h.update(&(u.server_id.len() as u32).to_le_bytes());
+    h.update(u.server_id.as_bytes());
+    h.update(&u.target_node_id);
+    h.update(&(u.role.len() as u32).to_le_bytes());
+    h.update(u.role.as_bytes());
+    h.update(&u.updated_at_ms.to_le_bytes());
+    *h.finalize().as_bytes()
+}
+
+fn server_sync_request_digest(s: &SignedServerSyncRequest) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"LibreChat/v1/ServerSyncRequest");
+    h.update(&s.requester_node_id);
+    h.update(&s.requester_x25519_pub);
+    h.update(&(s.server_id.len() as u32).to_le_bytes());
+    h.update(s.server_id.as_bytes());
+    h.update(&s.since_ms.to_le_bytes());
+    *h.finalize().as_bytes()
+}
+
+/// Active build target platform tag broadcast inside presence packets.
+pub fn current_platform_tag() -> &'static str {
+    if cfg!(target_os = "android") {
+        "Mobile"
+    } else {
+        "Desktop"
+    }
 }
 
 /// Deterministic display timestamp helper in milliseconds.

@@ -3,8 +3,12 @@ package com.polskiewin.librechat.ui.screens
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,6 +28,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.Call
@@ -34,11 +39,13 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.PersonRemove
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.SportsEsports
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -55,6 +62,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.ToggleButton
@@ -80,11 +88,20 @@ import androidx.fragment.app.FragmentActivity
 import coil.compose.AsyncImage
 import com.polskiewin.librechat.model.LocalProfile
 import com.polskiewin.librechat.model.PeerRecord
+import com.polskiewin.librechat.model.ServerRecord
+import com.polskiewin.librechat.ui.components.AccentColorPickerRow
 import com.polskiewin.librechat.ui.components.ExpressivePeerAvatar
+import com.polskiewin.librechat.ui.components.PlatformIndicatorIcon
+import com.polskiewin.librechat.ui.components.ProfileBadgesRow
+import com.polskiewin.librechat.ui.components.SELECTABLE_BADGES
+import com.polskiewin.librechat.ui.components.ServerTagPill
 import com.polskiewin.librechat.ui.components.copyToClipboard
+import com.polskiewin.librechat.ui.components.formatPresenceLine
+import com.polskiewin.librechat.ui.components.parseHexColorOrNull
 import com.polskiewin.librechat.ui.components.presenceStatusColor
 import com.polskiewin.librechat.ui.components.presenceStatusLabel
 import com.polskiewin.librechat.ui.theme.LibreChatPalette
+import com.polskiewin.librechat.ui.theme.LocalLibreThemeSpec
 import com.polskiewin.librechat.util.BiometricVault
 import com.polskiewin.librechat.util.QrCodeGenerator
 import java.io.File
@@ -92,24 +109,51 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ProfileScreen(
     profile: LocalProfile,
+    servers: List<ServerRecord>,
     endpointTicket: String,
+    myInviteUrl: String,
     exportedBackup: String?,
-    onSaveProfile: (displayName: String, pronouns: String, bio: String, avatarUri: Uri?, bannerUri: Uri?) -> Unit,
-    onSavePresence: (status: String, customStatus: String) -> Unit,
+    autoGamePresenceEnabled: Boolean,
+    hasUsageStatsAccess: Boolean,
+    detectedGameName: String?,
+    onSaveProfile: (
+        displayName: String,
+        pronouns: String,
+        bio: String,
+        accentColor: String,
+        badges: List<String>,
+        showHoursBadge: Boolean,
+        gamePlaytimeTag: String,
+        activeServerId: String,
+        avatarUri: Uri?,
+        bannerUri: Uri?,
+    ) -> Unit,
+    onSavePresence: (status: String, customStatus: String, activeGame: String) -> Unit,
+    onToggleAutoGamePresence: (Boolean) -> Unit,
+    onOpenUsageAccessSettings: () -> Unit,
+    onOpenWrapped: () -> Unit,
     onExportBackup: (passphrase: String) -> Unit,
     onClearExportedBackup: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val activity = context as? FragmentActivity
+    val reduceAnim = LocalLibreThemeSpec.current.reduceAnimations
     var displayName by remember(profile.displayName) { mutableStateOf(profile.displayName) }
     var pronouns by remember(profile.pronouns) { mutableStateOf(profile.pronouns) }
     var bio by remember(profile.bio) { mutableStateOf(profile.bio) }
+    var accentColor by remember(profile.accentColor) { mutableStateOf(profile.accentColor) }
+    var selectedBadges by remember(profile.badges) { mutableStateOf(profile.badges) }
+    var showHoursBadge by remember(profile.showHoursBadge) { mutableStateOf(profile.showHoursBadge) }
+    var gamePlaytimeTag by remember(profile.gamePlaytimeTag) { mutableStateOf(profile.gamePlaytimeTag) }
+    var activeServerId by remember(profile.activeServerId) { mutableStateOf(profile.activeServerId) }
     var presenceStatus by remember(profile.presenceStatus) { mutableStateOf(profile.presenceStatus) }
     var customStatus by remember(profile.customStatus) { mutableStateOf(profile.customStatus) }
+    var activeGame by remember(profile.activeGame) { mutableStateOf(profile.activeGame) }
     var pendingAvatarUri by remember { mutableStateOf<Uri?>(null) }
     var pendingBannerUri by remember { mutableStateOf<Uri?>(null) }
     var showExportPrompt by remember { mutableStateOf(false) }
@@ -119,6 +163,12 @@ fun ProfileScreen(
     var showBiometricEnrollDialog by remember { mutableStateOf(false) }
     var biometricEnrolled by remember { mutableStateOf(BiometricVault.isEnrolled(context)) }
     val biometricSupported = remember { BiometricVault.canUseBiometric(context) }
+
+    val resolvedAccent by animateColorAsState(
+        targetValue = parseHexColorOrNull(accentColor) ?: MaterialTheme.colorScheme.primaryContainer,
+        animationSpec = if (reduceAnim) snap() else spring(),
+        label = "profileAccent"
+    )
 
     val avatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) pendingAvatarUri = uri
@@ -148,7 +198,7 @@ fun ProfileScreen(
                     .background(
                         Brush.linearGradient(
                             listOf(
-                                MaterialTheme.colorScheme.primaryContainer,
+                                resolvedAccent,
                                 MaterialTheme.colorScheme.tertiaryContainer,
                                 MaterialTheme.colorScheme.surfaceContainerHigh
                             )
@@ -172,7 +222,7 @@ fun ProfileScreen(
                         .align(Alignment.TopEnd)
                         .padding(12.dp)
                 ) {
-                    Icon(Icons.Rounded.PhotoCamera, contentDescription = "Change banner")
+                    Icon(Icons.Rounded.PhotoCamera, contentDescription = "Change banner (free WebP)")
                 }
             }
 
@@ -185,7 +235,7 @@ fun ProfileScreen(
                     modifier = Modifier
                         .size(96.dp)
                         .clip(MaterialShapes.Cookie7Sided.toShape())
-                        .background(MaterialTheme.colorScheme.background)
+                        .background(resolvedAccent)
                         .padding(4.dp)
                         .clickable { avatarPicker.launch("image/*") }
                 ) {
@@ -230,13 +280,24 @@ fun ProfileScreen(
             modifier = Modifier.padding(horizontal = 20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text(
-                text = profile.displayName,
-                style = MaterialTheme.typography.headlineMediumEmphasized
-            )
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = profile.displayName,
+                    style = MaterialTheme.typography.headlineMediumEmphasized
+                )
+                ServerTagPill(
+                    tag = profile.serverTag,
+                    icon = profile.serverTagIcon,
+                    accentColorHex = profile.accentColor
+                )
+                PlatformIndicatorIcon(platform = profile.platform, size = 18.dp)
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Surface(
                     shape = MaterialTheme.shapes.small,
@@ -275,19 +336,37 @@ fun ProfileScreen(
                 }
             }
 
-            AssistChip(
-                onClick = {},
-                leadingIcon = {
-                    Icon(
-                        Icons.Rounded.CalendarMonth,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                },
-                label = { Text("Joined $joinedText") }
+            ProfileBadgesRow(
+                badges = profile.badges,
+                showHoursBadge = profile.showHoursBadge,
+                activeHoursTenths = profile.activeHoursTenths,
+                gamePlaytimeTag = profile.gamePlaytimeTag
             )
 
-            // Presence & Custom Status Card
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                AssistChip(
+                    onClick = {},
+                    leadingIcon = {
+                        Icon(
+                            Icons.Rounded.CalendarMonth,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    },
+                    label = { Text("Joined $joinedText") }
+                )
+                FilledTonalButton(onClick = onOpenWrapped) {
+                    Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("LibreCord Wrapped")
+                }
+            }
+
+            // Presence, Game Presence & Opt-In UsageStats Card
             Card(
                 shape = MaterialTheme.shapes.large,
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)
@@ -307,7 +386,7 @@ fun ProfileScreen(
                                 .background(presenceStatusColor(presenceStatus))
                         )
                         Text(
-                            text = "Presence & Custom Status",
+                            text = "Presence & Game Activity (${profile.platform})",
                             style = MaterialTheme.typography.titleMediumEmphasized
                         )
                     }
@@ -330,7 +409,7 @@ fun ProfileScreen(
                                         checked = presenceStatus == key,
                                         onCheckedChange = {
                                             presenceStatus = key
-                                            onSavePresence(key, customStatus)
+                                            onSavePresence(key, customStatus, activeGame)
                                         },
                                         shapes = shapes,
                                         modifier = Modifier.weight(1f)
@@ -346,6 +425,31 @@ fun ProfileScreen(
                         }
                     }
 
+                    OutlinedTextField(
+                        value = activeGame,
+                        onValueChange = { activeGame = it },
+                        label = { Text("Active Game (broadcasts Playing • ${profile.platform})") },
+                        placeholder = { Text("e.g. Geometry Dash") },
+                        leadingIcon = { Icon(Icons.Rounded.SportsEsports, contentDescription = null) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf("Geometry Dash", "Minecraft", "osu!lazer", "").forEach { preset ->
+                            AssistChip(
+                                onClick = {
+                                    activeGame = preset
+                                    onSavePresence(presenceStatus, customStatus, preset)
+                                },
+                                label = { Text(if (preset.isEmpty()) "Clear Game" else preset) }
+                            )
+                        }
+                    }
+
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -356,7 +460,7 @@ fun ProfileScreen(
                             label = { Text("Custom status", maxLines = 1) },
                             placeholder = {
                                 Text(
-                                    text = "e.g. Playing GD",
+                                    text = "e.g. Grinding extremes",
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -364,14 +468,62 @@ fun ProfileScreen(
                             singleLine = true,
                             modifier = Modifier.weight(1f)
                         )
-                        FilledTonalButton(onClick = { onSavePresence(presenceStatus, customStatus) }) {
+                        FilledTonalButton(
+                            onClick = { onSavePresence(presenceStatus, customStatus, activeGame) }
+                        ) {
                             Text("Set", maxLines = 1)
+                        }
+                    }
+
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.surfaceContainer
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                    Text(
+                                        text = "Opt-In Auto Game Presence",
+                                        style = MaterialTheme.typography.titleSmall
+                                    )
+                                    Text(
+                                        text = "Uses Android UsageStatsManager only if enabled & granted.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(
+                                    checked = autoGamePresenceEnabled,
+                                    onCheckedChange = onToggleAutoGamePresence
+                                )
+                            }
+                            if (autoGamePresenceEnabled && !hasUsageStatsAccess) {
+                                OutlinedButton(
+                                    onClick = onOpenUsageAccessSettings,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("Grant Optional Usage Access in Settings")
+                                }
+                            } else if (autoGamePresenceEnabled && !detectedGameName.isNullOrBlank()) {
+                                Text(
+                                    text = "Detected foreground game: $detectedGameName",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = LibreChatPalette.OnlineMint
+                                )
+                            }
                         }
                     }
                 }
             }
 
-            // Rich Profile Editor Card
+            // Rich Profile Editor Card (Free Banners, Accent Colors, Badges, Server Tag)
             Card(
                 shape = MaterialTheme.shapes.large,
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
@@ -381,9 +533,106 @@ fun ProfileScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text(
-                        text = "Edit Signed Metadata",
+                        text = "Customize Profile & Signed Metadata (100% Free)",
                         style = MaterialTheme.typography.titleMediumEmphasized
                     )
+                    Text(
+                        text = "Profile Accent Color",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    AccentColorPickerRow(
+                        selectedHex = accentColor,
+                        onSelectHex = { accentColor = it }
+                    )
+
+                    Text(
+                        text = "Profile Vector Badges",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        SELECTABLE_BADGES.forEach { badge ->
+                            val isChecked = selectedBadges.contains(badge.id)
+                            ToggleButton(
+                                checked = isChecked,
+                                onCheckedChange = { checked ->
+                                    selectedBadges = if (checked) {
+                                        (selectedBadges + badge.id).distinct()
+                                    } else {
+                                        selectedBadges.filterNot { it == badge.id }
+                                    }
+                                }
+                            ) {
+                                Icon(
+                                    badge.icon,
+                                    contentDescription = badge.label,
+                                    tint = badge.tint,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(badge.label)
+                            }
+                        }
+                    }
+
+                    if (servers.isNotEmpty()) {
+                        Text(
+                            text = "Equipped 4-Char Server Tag",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            ToggleButton(
+                                checked = activeServerId.isBlank(),
+                                onCheckedChange = { if (it) activeServerId = "" }
+                            ) {
+                                Text("None")
+                            }
+                            servers.filter { it.serverTag.isNotBlank() }.forEach { srv ->
+                                ToggleButton(
+                                    checked = activeServerId == srv.id,
+                                    onCheckedChange = { checked ->
+                                        activeServerId = if (checked) srv.id else ""
+                                    }
+                                ) {
+                                    Text("${srv.tagIcon} ${srv.serverTag}".trim())
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Show \"Hours Active\" Badge", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                text = "Tracked locally in SQLite (${String.format("%.1fh", profile.activeHoursTenths / 10.0)})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = showHoursBadge,
+                            onCheckedChange = { showHoursBadge = it }
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = gamePlaytimeTag,
+                        onValueChange = { gamePlaytimeTag = it },
+                        label = { Text("Self-Reported Game Playtime Tag (optional)") },
+                        placeholder = { Text("e.g. GD · 420h") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
                     OutlinedTextField(
                         value = displayName,
                         onValueChange = { displayName = it },
@@ -407,7 +656,18 @@ fun ProfileScreen(
                     )
                     Button(
                         onClick = {
-                            onSaveProfile(displayName, pronouns, bio, pendingAvatarUri, pendingBannerUri)
+                            onSaveProfile(
+                                displayName,
+                                pronouns,
+                                bio,
+                                accentColor,
+                                selectedBadges,
+                                showHoursBadge,
+                                gamePlaytimeTag,
+                                activeServerId,
+                                pendingAvatarUri,
+                                pendingBannerUri
+                            )
                             pendingAvatarUri = null
                             pendingBannerUri = null
                         },
@@ -421,7 +681,7 @@ fun ProfileScreen(
                 }
             }
 
-            // Sovereign Identity & Backup Vault Card
+            // Sovereign Identity & Deep-Link Invite Card
             Card(
                 shape = MaterialTheme.shapes.large,
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)
@@ -431,7 +691,7 @@ fun ProfileScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        text = "Sovereign Node Identity",
+                        text = "Sovereign Node Identity & Invite Link",
                         style = MaterialTheme.typography.titleMediumEmphasized
                     )
                     Text(
@@ -448,6 +708,16 @@ fun ProfileScreen(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                    if (myInviteUrl.isNotBlank()) {
+                        OutlinedButton(
+                            onClick = { copyToClipboard(context, "LibreCord Invite URL", myInviteUrl) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Rounded.Link, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Copy polskiewin.github.io Invite URL", maxLines = 1)
+                        }
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilledTonalButton(
                             onClick = { showQrModal = true },
@@ -653,6 +923,9 @@ fun PeerProfileSheet(
         else SimpleDateFormat("MMM dd, yyyy", Locale.US).format(Date(peer.joinedAtMs))
     }
 
+    val peerAccent = parseHexColorOrNull(peer.accentColor)
+        ?: MaterialTheme.colorScheme.primaryContainer
+
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
             modifier = Modifier
@@ -667,7 +940,7 @@ fun PeerProfileSheet(
                     .background(
                         Brush.linearGradient(
                             listOf(
-                                MaterialTheme.colorScheme.primaryContainer,
+                                peerAccent,
                                 MaterialTheme.colorScheme.secondaryContainer
                             )
                         )
@@ -699,17 +972,30 @@ fun PeerProfileSheet(
                         presenceStatus = peer.presenceStatus
                     )
                     Column {
-                        Text(peer.displayName, style = MaterialTheme.typography.headlineSmall)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(peer.displayName, style = MaterialTheme.typography.headlineSmall)
+                            ServerTagPill(
+                                tag = peer.serverTag,
+                                icon = peer.serverTagIcon,
+                                accentColorHex = peer.accentColor
+                            )
+                            PlatformIndicatorIcon(platform = peer.platform, size = 16.dp)
+                        }
                         Text(
                             text = "@${peer.username} · ID #${peer.memberNumber}" +
                                 if (peer.pronouns.isNotBlank()) " · ${peer.pronouns}" else "",
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.primary
                         )
-                        val statusLine = buildString {
-                            append(presenceStatusLabel(peer.presenceStatus))
-                            if (peer.customStatus.isNotBlank()) append(" · ${peer.customStatus}")
-                        }
+                        val statusLine = formatPresenceLine(
+                            presenceStatus = peer.presenceStatus,
+                            customStatus = peer.customStatus,
+                            activeGame = peer.activeGame,
+                            platform = peer.platform
+                        )
                         Text(
                             text = statusLine,
                             style = MaterialTheme.typography.labelMedium,
@@ -717,6 +1003,13 @@ fun PeerProfileSheet(
                         )
                     }
                 }
+
+                ProfileBadgesRow(
+                    badges = peer.badges,
+                    showHoursBadge = peer.showHoursBadge,
+                    activeHoursTenths = peer.activeHoursTenths,
+                    gamePlaytimeTag = peer.gamePlaytimeTag
+                )
 
                 if (peer.bio.isNotBlank()) {
                     Surface(

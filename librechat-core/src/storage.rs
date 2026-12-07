@@ -17,12 +17,40 @@ pub struct LocalProfile {
     pub display_name: String,
     pub pronouns: String,
     pub bio: String,
+    #[serde(default)]
+    pub accent_color: String,
+    #[serde(default = "default_platform")]
+    pub platform: String,
     pub presence_status: String,
     pub custom_status: String,
+    #[serde(default)]
+    pub active_game: String,
+    #[serde(default)]
+    pub badges: Vec<String>,
+    #[serde(default = "default_true")]
+    pub show_hours_badge: bool,
+    #[serde(default)]
+    pub active_hours_tenths: u64,
+    #[serde(default)]
+    pub game_playtime_tag: String,
+    #[serde(default)]
+    pub active_server_id: String,
+    #[serde(default)]
+    pub server_tag: String,
+    #[serde(default)]
+    pub server_tag_icon: String,
     pub avatar_path: String,
     pub banner_path: String,
     pub joined_at_ms: i64,
     pub updated_at_ms: i64,
+}
+
+fn default_platform() -> String {
+    crate::crypto::current_platform_tag().to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Known remote peer metadata and cryptographic keys.
@@ -35,8 +63,28 @@ pub struct PeerRecord {
     pub display_name: String,
     pub pronouns: String,
     pub bio: String,
+    #[serde(default)]
+    pub accent_color: String,
+    #[serde(default)]
+    pub platform: String,
     pub presence_status: String,
     pub custom_status: String,
+    #[serde(default)]
+    pub active_game: String,
+    #[serde(default)]
+    pub badges: Vec<String>,
+    #[serde(default)]
+    pub show_hours_badge: bool,
+    #[serde(default)]
+    pub active_hours_tenths: u64,
+    #[serde(default)]
+    pub game_playtime_tag: String,
+    #[serde(default)]
+    pub active_server_id: String,
+    #[serde(default)]
+    pub server_tag: String,
+    #[serde(default)]
+    pub server_tag_icon: String,
     pub avatar_path: String,
     pub banner_path: String,
     pub joined_at_ms: i64,
@@ -61,7 +109,7 @@ pub struct BlockedPeerRecord {
     pub blocked_at_ms: i64,
 }
 
-/// Conversation summary (1-on-1 DM or multi-peer encrypted group).
+/// Conversation summary (1-on-1 DM, multi-peer encrypted group, or server channel).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConversationSummary {
     pub id: String,
@@ -70,6 +118,10 @@ pub struct ConversationSummary {
     pub topic: String,
     pub peer_node_id: String,
     pub invite_code: String,
+    #[serde(default)]
+    pub server_id: String,
+    #[serde(default)]
+    pub channel_order: i64,
     pub member_count: i64,
     pub last_message_preview: String,
     pub last_message_at_ms: i64,
@@ -83,6 +135,16 @@ pub struct MessageRecord {
     pub conversation_id: String,
     pub sender_node_id: String,
     pub sender_name: String,
+    #[serde(default)]
+    pub sender_platform: String,
+    #[serde(default)]
+    pub sender_server_tag: String,
+    #[serde(default)]
+    pub sender_server_tag_icon: String,
+    #[serde(default)]
+    pub sender_badges: Vec<String>,
+    #[serde(default)]
+    pub sender_accent_color: String,
     pub reply_to_id: Option<String>,
     pub reply_preview: Option<String>,
     pub body: String,
@@ -98,6 +160,77 @@ pub struct MessageRecord {
     pub created_at_ms: i64,
     pub reactions: Vec<ReactionSummary>,
     pub is_sender_blocked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerChannelRecord {
+    pub id: String,
+    pub server_id: String,
+    pub name: String,
+    pub topic: String,
+    pub kind: String,
+    pub position: i64,
+    pub unread_count: i64,
+    pub last_message_preview: String,
+    pub last_message_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerMemberRecord {
+    pub server_id: String,
+    pub node_id: String,
+    pub username: String,
+    pub display_name: String,
+    pub avatar_path: String,
+    pub presence_status: String,
+    pub platform: String,
+    pub active_game: String,
+    pub role: String,
+    pub joined_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerRecord {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub owner_node_id: String,
+    pub server_tag: String,
+    pub tag_icon: String,
+    pub icon_path: String,
+    pub banner_path: String,
+    pub invite_token: String,
+    pub vanity_slug: String,
+    pub invite_url: String,
+    pub member_count: i64,
+    pub channels: Vec<ServerChannelRecord>,
+    pub members: Vec<ServerMemberRecord>,
+    pub my_role: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WrappedStats {
+    pub total_messages_sent: u64,
+    pub total_messages_received: u64,
+    pub top_friend_node_id: String,
+    pub top_friend_name: String,
+    pub top_friend_username: String,
+    pub top_friend_avatar_path: String,
+    pub top_friend_message_count: u64,
+    pub longest_call_seconds: u64,
+    pub longest_call_title: String,
+    pub total_call_seconds: u64,
+    pub total_calls_count: u64,
+    pub app_active_seconds: u64,
+    pub most_used_emoji: String,
+    pub most_used_emoji_count: u64,
+    pub total_bytes_shared: u64,
+    pub total_bytes_received: u64,
+    pub total_files_shared: u64,
+    pub servers_joined: u64,
+    pub earned_badges: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,10 +269,21 @@ pub struct Storage {
 impl Storage {
     /// Open or initialize the SQLite database at `db_path` with WAL mode and migrations.
     pub fn open<P: AsRef<Path>>(db_path: P) -> Result<Self> {
-        if let Some(parent) = db_path.as_ref().parent() {
+        let db_ref = db_path.as_ref();
+        if let Some(parent) = db_ref.parent() {
             std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
-        let conn = Connection::open(db_path)?;
+        let conn = Connection::open(db_ref)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(db_ref, std::fs::Permissions::from_mode(0o600));
+        }
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -179,8 +323,17 @@ impl Storage {
                 display_name TEXT NOT NULL,
                 pronouns TEXT NOT NULL DEFAULT '',
                 bio TEXT NOT NULL DEFAULT '',
+                accent_color TEXT NOT NULL DEFAULT '',
+                platform TEXT NOT NULL DEFAULT 'Mobile',
                 presence_status TEXT NOT NULL DEFAULT 'online',
                 custom_status TEXT NOT NULL DEFAULT '',
+                active_game TEXT NOT NULL DEFAULT '',
+                badges_json TEXT NOT NULL DEFAULT '[]',
+                show_hours_badge INTEGER NOT NULL DEFAULT 1,
+                game_playtime_tag TEXT NOT NULL DEFAULT '',
+                active_server_id TEXT NOT NULL DEFAULT '',
+                server_tag TEXT NOT NULL DEFAULT '',
+                server_tag_icon TEXT NOT NULL DEFAULT '',
                 avatar_path TEXT NOT NULL DEFAULT '',
                 banner_path TEXT NOT NULL DEFAULT '',
                 joined_at_ms INTEGER NOT NULL,
@@ -196,8 +349,18 @@ impl Storage {
                 display_name TEXT NOT NULL,
                 pronouns TEXT NOT NULL DEFAULT '',
                 bio TEXT NOT NULL DEFAULT '',
+                accent_color TEXT NOT NULL DEFAULT '',
+                platform TEXT NOT NULL DEFAULT '',
                 presence_status TEXT NOT NULL DEFAULT 'offline',
                 custom_status TEXT NOT NULL DEFAULT '',
+                active_game TEXT NOT NULL DEFAULT '',
+                badges_json TEXT NOT NULL DEFAULT '[]',
+                show_hours_badge INTEGER NOT NULL DEFAULT 1,
+                active_hours_tenths INTEGER NOT NULL DEFAULT 0,
+                game_playtime_tag TEXT NOT NULL DEFAULT '',
+                active_server_id TEXT NOT NULL DEFAULT '',
+                server_tag TEXT NOT NULL DEFAULT '',
+                server_tag_icon TEXT NOT NULL DEFAULT '',
                 avatar_path TEXT NOT NULL DEFAULT '',
                 banner_path TEXT NOT NULL DEFAULT '',
                 joined_at_ms INTEGER NOT NULL DEFAULT 0,
@@ -240,12 +403,14 @@ impl Storage {
 
             CREATE TABLE IF NOT EXISTS conversations (
                 id TEXT PRIMARY KEY,
-                kind TEXT NOT NULL CHECK (kind IN ('dm', 'group')),
+                kind TEXT NOT NULL CHECK (kind IN ('dm', 'group', 'server_text', 'server_voice')),
                 title TEXT NOT NULL,
                 topic TEXT NOT NULL DEFAULT '',
                 peer_node_id TEXT NOT NULL DEFAULT '',
                 creator_node_id TEXT NOT NULL,
                 invite_code TEXT NOT NULL DEFAULT '',
+                server_id TEXT NOT NULL DEFAULT '',
+                channel_order INTEGER NOT NULL DEFAULT 0,
                 created_at_ms INTEGER NOT NULL,
                 last_message_at_ms INTEGER NOT NULL,
                 unread_count INTEGER NOT NULL DEFAULT 0
@@ -315,20 +480,116 @@ impl Storage {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS servers (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                owner_node_id TEXT NOT NULL,
+                server_tag TEXT NOT NULL DEFAULT '',
+                tag_icon TEXT NOT NULL DEFAULT '',
+                icon_path TEXT NOT NULL DEFAULT '',
+                banner_path TEXT NOT NULL DEFAULT '',
+                invite_token TEXT NOT NULL DEFAULT '',
+                vanity_slug TEXT NOT NULL DEFAULT '',
+                manifest_blob BLOB,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS server_members (
+                server_id TEXT NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+                node_id TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'member',
+                joined_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (server_id, node_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS local_activity (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                app_active_seconds INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL DEFAULT 0
+            );
             ",
         )?;
 
-        // Idempotent column migrations for databases created prior to librecord2.
+        // Idempotent column migrations for databases created prior to bugpatch1.
         for ddl in [
             "ALTER TABLE identity ADD COLUMN member_number INTEGER NOT NULL DEFAULT 1",
             "ALTER TABLE identity ADD COLUMN presence_status TEXT NOT NULL DEFAULT 'online'",
             "ALTER TABLE identity ADD COLUMN custom_status TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE identity ADD COLUMN accent_color TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE identity ADD COLUMN platform TEXT NOT NULL DEFAULT 'Mobile'",
+            "ALTER TABLE identity ADD COLUMN active_game TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE identity ADD COLUMN badges_json TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE identity ADD COLUMN show_hours_badge INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE identity ADD COLUMN game_playtime_tag TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE identity ADD COLUMN active_server_id TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE identity ADD COLUMN server_tag TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE identity ADD COLUMN server_tag_icon TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE peers ADD COLUMN member_number INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE peers ADD COLUMN presence_status TEXT NOT NULL DEFAULT 'offline'",
             "ALTER TABLE peers ADD COLUMN custom_status TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE peers ADD COLUMN friend_status TEXT NOT NULL DEFAULT 'none'",
+            "ALTER TABLE peers ADD COLUMN accent_color TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE peers ADD COLUMN platform TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE peers ADD COLUMN active_game TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE peers ADD COLUMN badges_json TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE peers ADD COLUMN show_hours_badge INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE peers ADD COLUMN active_hours_tenths INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE peers ADD COLUMN game_playtime_tag TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE peers ADD COLUMN active_server_id TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE peers ADD COLUMN server_tag TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE peers ADD COLUMN server_tag_icon TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE conversations ADD COLUMN server_id TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE conversations ADD COLUMN channel_order INTEGER NOT NULL DEFAULT 0",
         ] {
             let _ = conn.execute(ddl, []);
+        }
+
+        // Upgrade pre-bugpatch1 `conversations` CHECK constraint cleanly without losing rows.
+        let conv_sql: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'conversations'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(sql) = conv_sql {
+            if !sql.contains("server_text") {
+                conn.execute_batch(
+                    "
+                    PRAGMA foreign_keys = OFF;
+                    BEGIN IMMEDIATE;
+                    CREATE TABLE conversations_v2 (
+                        id TEXT PRIMARY KEY,
+                        kind TEXT NOT NULL CHECK (kind IN ('dm', 'group', 'server_text', 'server_voice')),
+                        title TEXT NOT NULL,
+                        topic TEXT NOT NULL DEFAULT '',
+                        peer_node_id TEXT NOT NULL DEFAULT '',
+                        creator_node_id TEXT NOT NULL,
+                        invite_code TEXT NOT NULL DEFAULT '',
+                        server_id TEXT NOT NULL DEFAULT '',
+                        channel_order INTEGER NOT NULL DEFAULT 0,
+                        created_at_ms INTEGER NOT NULL,
+                        last_message_at_ms INTEGER NOT NULL,
+                        unread_count INTEGER NOT NULL DEFAULT 0
+                    );
+                    INSERT INTO conversations_v2 (
+                        id, kind, title, topic, peer_node_id, creator_node_id, invite_code,
+                        server_id, channel_order, created_at_ms, last_message_at_ms, unread_count
+                    )
+                    SELECT id, kind, title, topic, peer_node_id, creator_node_id, invite_code,
+                           COALESCE(server_id, ''), COALESCE(channel_order, 0),
+                           created_at_ms, last_message_at_ms, unread_count
+                    FROM conversations;
+                    DROP TABLE conversations;
+                    ALTER TABLE conversations_v2 RENAME TO conversations;
+                    COMMIT;
+                    PRAGMA foreign_keys = ON;
+                    ",
+                )?;
+            }
         }
         Ok(())
     }
@@ -360,13 +621,16 @@ impl Storage {
 
     pub fn save_identity(&self, profile: &LocalProfile, encrypted_secret_blob: &[u8]) -> Result<()> {
         let conn = self.conn.lock();
+        let badges_json = serde_json::to_string(&profile.badges).unwrap_or_else(|_| "[]".to_string());
         conn.execute(
             "
             INSERT INTO identity (
                 id, node_id, x25519_pub, member_number, username, display_name, pronouns,
-                bio, presence_status, custom_status, avatar_path, banner_path,
+                bio, accent_color, platform, presence_status, custom_status, active_game,
+                badges_json, show_hours_badge, game_playtime_tag, active_server_id,
+                server_tag, server_tag_icon, avatar_path, banner_path,
                 joined_at_ms, updated_at_ms, encrypted_secret_blob
-            ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
             ON CONFLICT(id) DO UPDATE SET
                 node_id = excluded.node_id,
                 x25519_pub = excluded.x25519_pub,
@@ -375,8 +639,17 @@ impl Storage {
                 display_name = excluded.display_name,
                 pronouns = excluded.pronouns,
                 bio = excluded.bio,
+                accent_color = excluded.accent_color,
+                platform = excluded.platform,
                 presence_status = excluded.presence_status,
                 custom_status = excluded.custom_status,
+                active_game = excluded.active_game,
+                badges_json = excluded.badges_json,
+                show_hours_badge = excluded.show_hours_badge,
+                game_playtime_tag = excluded.game_playtime_tag,
+                active_server_id = excluded.active_server_id,
+                server_tag = excluded.server_tag,
+                server_tag_icon = excluded.server_tag_icon,
                 avatar_path = excluded.avatar_path,
                 banner_path = excluded.banner_path,
                 updated_at_ms = excluded.updated_at_ms,
@@ -390,8 +663,17 @@ impl Storage {
                 profile.display_name,
                 profile.pronouns,
                 profile.bio,
+                profile.accent_color,
+                profile.platform,
                 profile.presence_status,
                 profile.custom_status,
+                profile.active_game,
+                badges_json,
+                if profile.show_hours_badge { 1 } else { 0 },
+                profile.game_playtime_tag,
+                profile.active_server_id,
+                profile.server_tag,
+                profile.server_tag_icon,
                 profile.avatar_path,
                 profile.banner_path,
                 profile.joined_at_ms,
@@ -403,16 +685,21 @@ impl Storage {
     }
 
     pub fn load_encrypted_secret_blob(&self) -> Result<(LocalProfile, Vec<u8>)> {
+        let (active_secs, call_secs) = self.get_total_active_seconds()?;
+        let active_hours_tenths = (active_secs + call_secs) / 360;
         let conn = self.conn.lock();
         conn.query_row(
             "
             SELECT node_id, x25519_pub, member_number, username, display_name, pronouns, bio,
-                   presence_status, custom_status, avatar_path, banner_path,
+                   accent_color, platform, presence_status, custom_status, active_game,
+                   badges_json, show_hours_badge, game_playtime_tag, active_server_id,
+                   server_tag, server_tag_icon, avatar_path, banner_path,
                    joined_at_ms, updated_at_ms, encrypted_secret_blob
             FROM identity WHERE id = 1
             ",
             [],
             |r| {
+                let badges_raw: String = r.get(12)?;
                 let profile = LocalProfile {
                     node_id: r.get(0)?,
                     x25519_pub: r.get(1)?,
@@ -421,14 +708,24 @@ impl Storage {
                     display_name: r.get(4)?,
                     pronouns: r.get(5)?,
                     bio: r.get(6)?,
-                    presence_status: r.get(7)?,
-                    custom_status: r.get(8)?,
-                    avatar_path: r.get(9)?,
-                    banner_path: r.get(10)?,
-                    joined_at_ms: r.get(11)?,
-                    updated_at_ms: r.get(12)?,
+                    accent_color: r.get(7)?,
+                    platform: r.get(8)?,
+                    presence_status: r.get(9)?,
+                    custom_status: r.get(10)?,
+                    active_game: r.get(11)?,
+                    badges: parse_badges_json(&badges_raw),
+                    show_hours_badge: r.get::<_, i64>(13)? > 0,
+                    active_hours_tenths,
+                    game_playtime_tag: r.get(14)?,
+                    active_server_id: r.get(15)?,
+                    server_tag: r.get(16)?,
+                    server_tag_icon: r.get(17)?,
+                    avatar_path: r.get(18)?,
+                    banner_path: r.get(19)?,
+                    joined_at_ms: r.get(20)?,
+                    updated_at_ms: r.get(21)?,
                 };
-                let blob: Vec<u8> = r.get(13)?;
+                let blob: Vec<u8> = r.get(22)?;
                 Ok((profile, blob))
             },
         )
@@ -441,16 +738,21 @@ impl Storage {
     }
 
     pub fn get_local_profile(&self) -> Result<Option<LocalProfile>> {
+        let (active_secs, call_secs) = self.get_total_active_seconds()?;
+        let active_hours_tenths = (active_secs + call_secs) / 360;
         let conn = self.conn.lock();
         conn.query_row(
             "
             SELECT node_id, x25519_pub, member_number, username, display_name, pronouns, bio,
-                   presence_status, custom_status, avatar_path, banner_path,
+                   accent_color, platform, presence_status, custom_status, active_game,
+                   badges_json, show_hours_badge, game_playtime_tag, active_server_id,
+                   server_tag, server_tag_icon, avatar_path, banner_path,
                    joined_at_ms, updated_at_ms
             FROM identity WHERE id = 1
             ",
             [],
             |r| {
+                let badges_raw: String = r.get(12)?;
                 Ok(LocalProfile {
                     node_id: r.get(0)?,
                     x25519_pub: r.get(1)?,
@@ -459,12 +761,22 @@ impl Storage {
                     display_name: r.get(4)?,
                     pronouns: r.get(5)?,
                     bio: r.get(6)?,
-                    presence_status: r.get(7)?,
-                    custom_status: r.get(8)?,
-                    avatar_path: r.get(9)?,
-                    banner_path: r.get(10)?,
-                    joined_at_ms: r.get(11)?,
-                    updated_at_ms: r.get(12)?,
+                    accent_color: r.get(7)?,
+                    platform: r.get(8)?,
+                    presence_status: r.get(9)?,
+                    custom_status: r.get(10)?,
+                    active_game: r.get(11)?,
+                    badges: parse_badges_json(&badges_raw),
+                    show_hours_badge: r.get::<_, i64>(13)? > 0,
+                    active_hours_tenths,
+                    game_playtime_tag: r.get(14)?,
+                    active_server_id: r.get(15)?,
+                    server_tag: r.get(16)?,
+                    server_tag_icon: r.get(17)?,
+                    avatar_path: r.get(18)?,
+                    banner_path: r.get(19)?,
+                    joined_at_ms: r.get(20)?,
+                    updated_at_ms: r.get(21)?,
                 })
             },
         )
@@ -472,28 +784,58 @@ impl Storage {
         .map_err(Into::into)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_local_profile(
         &self,
         display_name: &str,
         pronouns: &str,
         bio: &str,
+        accent_color: &str,
+        badges: &[String],
+        show_hours_badge: bool,
+        game_playtime_tag: &str,
+        active_server_id: &str,
+        server_tag: &str,
+        server_tag_icon: &str,
         avatar_path: &str,
         banner_path: &str,
         updated_at_ms: i64,
     ) -> Result<()> {
         let conn = self.conn.lock();
+        let badges_json = serde_json::to_string(badges).unwrap_or_else(|_| "[]".to_string());
         let rows = conn.execute(
             "
             UPDATE identity SET
                 display_name = ?1,
                 pronouns = ?2,
                 bio = ?3,
-                avatar_path = ?4,
-                banner_path = ?5,
-                updated_at_ms = ?6
+                accent_color = ?4,
+                badges_json = ?5,
+                show_hours_badge = ?6,
+                game_playtime_tag = ?7,
+                active_server_id = ?8,
+                server_tag = ?9,
+                server_tag_icon = ?10,
+                avatar_path = ?11,
+                banner_path = ?12,
+                updated_at_ms = ?13
             WHERE id = 1
             ",
-            params![display_name, pronouns, bio, avatar_path, banner_path, updated_at_ms],
+            params![
+                display_name,
+                pronouns,
+                bio,
+                accent_color,
+                badges_json,
+                if show_hours_badge { 1 } else { 0 },
+                game_playtime_tag,
+                active_server_id,
+                server_tag,
+                server_tag_icon,
+                avatar_path,
+                banner_path,
+                updated_at_ms
+            ],
         )?;
         if rows == 0 {
             return Err(LibreChatError::NotFound("no local profile to update".into()));
@@ -505,6 +847,8 @@ impl Storage {
         &self,
         presence_status: &str,
         custom_status: &str,
+        active_game: &str,
+        platform: &str,
         updated_at_ms: i64,
     ) -> Result<()> {
         let conn = self.conn.lock();
@@ -513,10 +857,12 @@ impl Storage {
             UPDATE identity SET
                 presence_status = ?1,
                 custom_status = ?2,
-                updated_at_ms = ?3
+                active_game = ?3,
+                platform = ?4,
+                updated_at_ms = ?5
             WHERE id = 1
             ",
-            params![presence_status, custom_status, updated_at_ms],
+            params![presence_status, custom_status, active_game, platform, updated_at_ms],
         )?;
         if rows == 0 {
             return Err(LibreChatError::NotFound("no local profile to update presence".into()));
@@ -551,13 +897,17 @@ impl Storage {
         } else {
             peer.friend_status.as_str()
         };
+        let badges_json = serde_json::to_string(&peer.badges).unwrap_or_else(|_| "[]".to_string());
         conn.execute(
             "
             INSERT INTO peers (
                 node_id, x25519_pub, member_number, username, display_name, pronouns, bio,
-                presence_status, custom_status, avatar_path, banner_path,
+                accent_color, platform, presence_status, custom_status, active_game,
+                badges_json, show_hours_badge, active_hours_tenths, game_playtime_tag,
+                active_server_id, server_tag, server_tag_icon,
+                avatar_path, banner_path,
                 joined_at_ms, last_seen_ms, relay_url, is_trusted, friend_status
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 1, ?15)
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, 1, ?25)
             ON CONFLICT(node_id) DO UPDATE SET
                 x25519_pub = CASE WHEN excluded.x25519_pub != '' THEN excluded.x25519_pub ELSE peers.x25519_pub END,
                 member_number = CASE WHEN peers.member_number > 0 THEN peers.member_number ELSE excluded.member_number END,
@@ -565,8 +915,18 @@ impl Storage {
                 display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE peers.display_name END,
                 pronouns = excluded.pronouns,
                 bio = excluded.bio,
+                accent_color = CASE WHEN excluded.accent_color != '' THEN excluded.accent_color ELSE peers.accent_color END,
+                platform = CASE WHEN excluded.platform != '' THEN excluded.platform ELSE peers.platform END,
                 presence_status = CASE WHEN excluded.presence_status != '' THEN excluded.presence_status ELSE peers.presence_status END,
                 custom_status = excluded.custom_status,
+                active_game = excluded.active_game,
+                badges_json = CASE WHEN excluded.badges_json != '[]' THEN excluded.badges_json ELSE peers.badges_json END,
+                show_hours_badge = excluded.show_hours_badge,
+                active_hours_tenths = CASE WHEN excluded.active_hours_tenths > 0 THEN excluded.active_hours_tenths ELSE peers.active_hours_tenths END,
+                game_playtime_tag = excluded.game_playtime_tag,
+                active_server_id = excluded.active_server_id,
+                server_tag = excluded.server_tag,
+                server_tag_icon = excluded.server_tag_icon,
                 avatar_path = CASE WHEN excluded.avatar_path != '' THEN excluded.avatar_path ELSE peers.avatar_path END,
                 banner_path = CASE WHEN excluded.banner_path != '' THEN excluded.banner_path ELSE peers.banner_path END,
                 joined_at_ms = CASE WHEN excluded.joined_at_ms > 0 THEN excluded.joined_at_ms ELSE peers.joined_at_ms END,
@@ -582,8 +942,18 @@ impl Storage {
                 peer.display_name,
                 peer.pronouns,
                 peer.bio,
+                peer.accent_color,
+                peer.platform,
                 peer.presence_status,
                 peer.custom_status,
+                peer.active_game,
+                badges_json,
+                if peer.show_hours_badge { 1 } else { 0 },
+                peer.active_hours_tenths as i64,
+                peer.game_playtime_tag,
+                peer.active_server_id,
+                peer.server_tag,
+                peer.server_tag_icon,
                 peer.avatar_path,
                 peer.banner_path,
                 peer.joined_at_ms,
@@ -621,6 +991,8 @@ impl Storage {
         node_id: &str,
         presence_status: &str,
         custom_status: &str,
+        platform: &str,
+        active_game: &str,
         last_seen_ms: i64,
     ) -> Result<()> {
         let conn = self.conn.lock();
@@ -629,10 +1001,12 @@ impl Storage {
             UPDATE peers SET
                 presence_status = ?2,
                 custom_status = ?3,
-                last_seen_ms = ?4
+                platform = CASE WHEN ?4 != '' THEN ?4 ELSE platform END,
+                active_game = ?5,
+                last_seen_ms = ?6
             WHERE node_id = ?1
             ",
-            params![node_id, presence_status, custom_status, last_seen_ms],
+            params![node_id, presence_status, custom_status, platform, active_game, last_seen_ms],
         )?;
         Ok(())
     }
@@ -642,35 +1016,17 @@ impl Storage {
         conn.query_row(
             "
             SELECT p.node_id, p.x25519_pub, p.member_number, p.username, p.display_name,
-                   p.pronouns, p.bio, p.presence_status, p.custom_status, p.avatar_path,
-                   p.banner_path, p.joined_at_ms, p.last_seen_ms, p.relay_url,
+                   p.pronouns, p.bio, p.accent_color, p.platform,
+                   p.presence_status, p.custom_status, p.active_game,
+                   p.badges_json, p.show_hours_badge, p.active_hours_tenths, p.game_playtime_tag,
+                   p.active_server_id, p.server_tag, p.server_tag_icon,
+                   p.avatar_path, p.banner_path, p.joined_at_ms, p.last_seen_ms, p.relay_url,
                    EXISTS(SELECT 1 FROM blocked_peers bp WHERE bp.node_id = p.node_id) AS is_blocked,
                    p.friend_status
             FROM peers p WHERE p.node_id = ?1
             ",
             params![node_id],
-            |r| {
-                let status: String = r.get(7)?;
-                Ok(PeerRecord {
-                    node_id: r.get(0)?,
-                    x25519_pub: r.get(1)?,
-                    member_number: r.get::<_, i64>(2)?.max(0) as u64,
-                    username: r.get(3)?,
-                    display_name: r.get(4)?,
-                    pronouns: r.get(5)?,
-                    bio: r.get(6)?,
-                    presence_status: status.clone(),
-                    custom_status: r.get(8)?,
-                    avatar_path: r.get(9)?,
-                    banner_path: r.get(10)?,
-                    joined_at_ms: r.get(11)?,
-                    last_seen_ms: r.get(12)?,
-                    relay_url: r.get(13)?,
-                    is_online: status != "offline",
-                    is_blocked: r.get::<_, i64>(14)? > 0,
-                    friend_status: r.get(15)?,
-                })
-            },
+            |r| row_to_peer_record(r),
         )
         .optional()
         .map_err(Into::into)
@@ -681,8 +1037,11 @@ impl Storage {
         let mut stmt = conn.prepare(
             "
             SELECT p.node_id, p.x25519_pub, p.member_number, p.username, p.display_name,
-                   p.pronouns, p.bio, p.presence_status, p.custom_status, p.avatar_path,
-                   p.banner_path, p.joined_at_ms, p.last_seen_ms, p.relay_url,
+                   p.pronouns, p.bio, p.accent_color, p.platform,
+                   p.presence_status, p.custom_status, p.active_game,
+                   p.badges_json, p.show_hours_badge, p.active_hours_tenths, p.game_playtime_tag,
+                   p.active_server_id, p.server_tag, p.server_tag_icon,
+                   p.avatar_path, p.banner_path, p.joined_at_ms, p.last_seen_ms, p.relay_url,
                    EXISTS(SELECT 1 FROM blocked_peers bp WHERE bp.node_id = p.node_id) AS is_blocked,
                    p.friend_status
             FROM peers p
@@ -694,28 +1053,7 @@ impl Storage {
             END, p.last_seen_ms DESC, p.display_name ASC
             ",
         )?;
-        let rows = stmt.query_map([], |r| {
-            let status: String = r.get(7)?;
-            Ok(PeerRecord {
-                node_id: r.get(0)?,
-                x25519_pub: r.get(1)?,
-                member_number: r.get::<_, i64>(2)?.max(0) as u64,
-                username: r.get(3)?,
-                display_name: r.get(4)?,
-                pronouns: r.get(5)?,
-                bio: r.get(6)?,
-                presence_status: status.clone(),
-                custom_status: r.get(8)?,
-                avatar_path: r.get(9)?,
-                banner_path: r.get(10)?,
-                joined_at_ms: r.get(11)?,
-                last_seen_ms: r.get(12)?,
-                relay_url: r.get(13)?,
-                is_online: status != "offline",
-                is_blocked: r.get::<_, i64>(14)? > 0,
-                friend_status: r.get(15)?,
-            })
-        })?;
+        let rows = stmt.query_map([], row_to_peer_record)?;
         let mut peers = Vec::new();
         for row in rows {
             peers.push(row?);
@@ -886,6 +1224,8 @@ impl Storage {
                 c.topic,
                 c.peer_node_id,
                 c.invite_code,
+                c.server_id,
+                c.channel_order,
                 (SELECT COUNT(*) FROM conversation_members cm WHERE cm.conversation_id = c.id) AS member_count,
                 COALESCE((SELECT m.body FROM messages m WHERE m.conversation_id = c.id ORDER BY m.created_at_ms DESC LIMIT 1), '') AS last_preview,
                 c.last_message_at_ms,
@@ -902,10 +1242,12 @@ impl Storage {
                 topic: r.get(3)?,
                 peer_node_id: r.get(4)?,
                 invite_code: r.get(5)?,
-                member_count: r.get(6)?,
-                last_message_preview: r.get(7)?,
-                last_message_at_ms: r.get(8)?,
-                unread_count: r.get(9)?,
+                server_id: r.get(6)?,
+                channel_order: r.get(7)?,
+                member_count: r.get(8)?,
+                last_message_preview: r.get(9)?,
+                last_message_at_ms: r.get(10)?,
+                unread_count: r.get(11)?,
             })
         })?;
         let mut out = Vec::new();
@@ -1295,11 +1637,12 @@ impl Storage {
                 m.id,
                 m.conversation_id,
                 m.sender_node_id,
-                COALESCE(
-                    (SELECT p.display_name FROM peers p WHERE p.node_id = m.sender_node_id),
-                    (SELECT i.display_name FROM identity i WHERE i.node_id = m.sender_node_id),
-                    substr(m.sender_node_id, 1, 8)
-                ) AS sender_name,
+                COALESCE(p.display_name, i.display_name, substr(m.sender_node_id, 1, 8)) AS sender_name,
+                COALESCE(p.platform, i.platform, '') AS sender_platform,
+                COALESCE(p.server_tag, i.server_tag, '') AS sender_server_tag,
+                COALESCE(p.server_tag_icon, i.server_tag_icon, '') AS sender_server_tag_icon,
+                COALESCE(p.badges_json, i.badges_json, '[]') AS sender_badges_json,
+                COALESCE(p.accent_color, i.accent_color, '') AS sender_accent_color,
                 m.reply_to_id,
                 (SELECT rm.body FROM messages rm WHERE rm.id = m.reply_to_id) AS reply_preview,
                 m.body,
@@ -1315,6 +1658,8 @@ impl Storage {
                 m.created_at_ms,
                 EXISTS(SELECT 1 FROM blocked_peers bp WHERE bp.node_id = m.sender_node_id) AS is_sender_blocked
             FROM messages m
+            LEFT JOIN peers p ON p.node_id = m.sender_node_id
+            LEFT JOIN identity i ON i.node_id = m.sender_node_id
             LEFT JOIN file_transfers ft ON ft.id = m.media_transfer_id
             WHERE m.conversation_id = ?1
             ORDER BY m.created_at_ms DESC
@@ -1322,26 +1667,32 @@ impl Storage {
             ",
         )?;
         let rows = stmt.query_map(params![conversation_id, limit], |r| {
+            let badges_raw: String = r.get(7)?;
             Ok(MessageRecord {
                 id: r.get(0)?,
                 conversation_id: r.get(1)?,
                 sender_node_id: r.get(2)?,
                 sender_name: r.get(3)?,
-                reply_to_id: r.get(4)?,
-                reply_preview: r.get(5)?,
-                body: r.get(6)?,
-                kind: r.get(7)?,
-                status: r.get(8)?,
-                media_transfer_id: r.get(9)?,
-                file_name: r.get(10)?,
-                mime_type: r.get(11)?,
-                total_bytes: r.get(12)?,
-                bytes_transferred: r.get(13)?,
-                transfer_status: r.get(14)?,
-                local_path: r.get(15)?,
-                created_at_ms: r.get(16)?,
+                sender_platform: r.get(4)?,
+                sender_server_tag: r.get(5)?,
+                sender_server_tag_icon: r.get(6)?,
+                sender_badges: parse_badges_json(&badges_raw),
+                sender_accent_color: r.get(8)?,
+                reply_to_id: r.get(9)?,
+                reply_preview: r.get(10)?,
+                body: r.get(11)?,
+                kind: r.get(12)?,
+                status: r.get(13)?,
+                media_transfer_id: r.get(14)?,
+                file_name: r.get(15)?,
+                mime_type: r.get(16)?,
+                total_bytes: r.get(17)?,
+                bytes_transferred: r.get(18)?,
+                transfer_status: r.get(19)?,
+                local_path: r.get(20)?,
+                created_at_ms: r.get(21)?,
                 reactions: Vec::new(),
-                is_sender_blocked: r.get::<_, i64>(17)? > 0,
+                is_sender_blocked: r.get::<_, i64>(22)? > 0,
             })
         })?;
         let mut messages = Vec::new();
@@ -1515,6 +1866,639 @@ impl Storage {
         )?;
         Ok(())
     }
+
+    pub fn record_app_active_seconds(&self, delta_seconds: u64, now_ms: i64) -> Result<u64> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT OR IGNORE INTO local_activity (id, app_active_seconds, updated_at_ms) VALUES (1, 0, ?1)",
+            params![now_ms],
+        )?;
+        if delta_seconds > 0 {
+            conn.execute(
+                "UPDATE local_activity SET app_active_seconds = app_active_seconds + ?1, updated_at_ms = ?2 WHERE id = 1",
+                params![delta_seconds as i64, now_ms],
+            )?;
+        }
+        let total: i64 = conn.query_row(
+            "SELECT app_active_seconds FROM local_activity WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(total.max(0) as u64)
+    }
+
+    pub fn get_total_active_seconds(&self) -> Result<(u64, u64)> {
+        let conn = self.conn.lock();
+        let app_secs: i64 = conn
+            .query_row(
+                "SELECT COALESCE((SELECT app_active_seconds FROM local_activity WHERE id = 1), 0)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let call_ms: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(MAX(0, COALESCE(ended_at_ms, started_at_ms) - started_at_ms)), 0) FROM call_logs",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        Ok((app_secs.max(0) as u64, (call_ms.max(0) as u64) / 1000))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_server(
+        &self,
+        server_id: &str,
+        name: &str,
+        description: &str,
+        owner_node_id: &str,
+        server_tag: &str,
+        tag_icon: &str,
+        icon_path: &str,
+        banner_path: &str,
+        invite_token: &str,
+        vanity_slug: &str,
+        manifest_blob: Option<&[u8]>,
+        created_at_ms: i64,
+        updated_at_ms: i64,
+    ) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "
+            INSERT INTO servers (
+                id, name, description, owner_node_id, server_tag, tag_icon,
+                icon_path, banner_path, invite_token, vanity_slug, manifest_blob,
+                created_at_ms, updated_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                description = excluded.description,
+                server_tag = excluded.server_tag,
+                tag_icon = excluded.tag_icon,
+                icon_path = CASE WHEN excluded.icon_path != '' THEN excluded.icon_path ELSE servers.icon_path END,
+                banner_path = CASE WHEN excluded.banner_path != '' THEN excluded.banner_path ELSE servers.banner_path END,
+                invite_token = CASE WHEN excluded.invite_token != '' THEN excluded.invite_token ELSE servers.invite_token END,
+                vanity_slug = excluded.vanity_slug,
+                manifest_blob = COALESCE(excluded.manifest_blob, servers.manifest_blob),
+                updated_at_ms = excluded.updated_at_ms
+            ",
+            params![
+                server_id,
+                name,
+                description,
+                owner_node_id,
+                server_tag,
+                tag_icon,
+                icon_path,
+                banner_path,
+                invite_token,
+                vanity_slug,
+                manifest_blob,
+                created_at_ms,
+                updated_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_server_channel(
+        &self,
+        channel_id: &str,
+        server_id: &str,
+        name: &str,
+        topic: &str,
+        kind: &str,
+        position: i64,
+        creator_node_id: &str,
+        now_ms: i64,
+    ) -> Result<()> {
+        let norm_kind = if kind == "server_voice" {
+            "server_voice"
+        } else {
+            "server_text"
+        };
+        let conn = self.conn.lock();
+        conn.execute(
+            "
+            INSERT INTO conversations (
+                id, kind, title, topic, peer_node_id, creator_node_id, invite_code,
+                server_id, channel_order, created_at_ms, last_message_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, '', ?5, '', ?6, ?7, ?8, ?8)
+            ON CONFLICT(id) DO UPDATE SET
+                kind = excluded.kind,
+                title = excluded.title,
+                topic = excluded.topic,
+                server_id = excluded.server_id,
+                channel_order = excluded.channel_order
+            ",
+            params![
+                channel_id,
+                norm_kind,
+                name,
+                topic,
+                creator_node_id,
+                server_id,
+                position,
+                now_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_server_member(
+        &self,
+        server_id: &str,
+        node_id: &str,
+        role: &str,
+        joined_at_ms: i64,
+    ) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "
+            INSERT INTO server_members (server_id, node_id, role, joined_at_ms)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(server_id, node_id) DO UPDATE SET
+                role = excluded.role
+            ",
+            params![server_id, node_id, role, joined_at_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn sync_server_channel_members(&self, server_id: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "
+            INSERT OR IGNORE INTO conversation_members (conversation_id, node_id, role, joined_at_ms)
+            SELECT c.id, sm.node_id, sm.role, sm.joined_at_ms
+            FROM conversations c
+            JOIN server_members sm ON sm.server_id = c.server_id
+            WHERE c.server_id = ?1
+            ",
+            params![server_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_server_member_role(&self, server_id: &str, node_id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT role FROM server_members WHERE server_id = ?1 AND node_id = ?2",
+            params![server_id, node_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_server_member_ids(&self, server_id: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT node_id FROM server_members WHERE server_id = ?1 ORDER BY joined_at_ms ASC",
+        )?;
+        let rows = stmt.query_map(params![server_id], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_server_manifest_blob(&self, server_id: &str) -> Result<Option<Vec<u8>>> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT manifest_blob FROM servers WHERE id = ?1",
+            params![server_id],
+            |r| r.get::<_, Option<Vec<u8>>>(0),
+        )
+        .optional()
+        .map(|opt| opt.flatten())
+        .map_err(Into::into)
+    }
+
+    pub fn get_server(&self, server_id: &str, local_node_id: &str) -> Result<Option<ServerRecord>> {
+        let servers = self.list_servers(local_node_id)?;
+        Ok(servers.into_iter().find(|s| s.id == server_id))
+    }
+
+    pub fn list_servers(&self, local_node_id: &str) -> Result<Vec<ServerRecord>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "
+            SELECT id, name, description, owner_node_id, server_tag, tag_icon,
+                   icon_path, banner_path, invite_token, vanity_slug,
+                   created_at_ms, updated_at_ms
+            FROM servers
+            ORDER BY updated_at_ms DESC, created_at_ms DESC
+            ",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, String>(9)?,
+                r.get::<_, i64>(10)?,
+                r.get::<_, i64>(11)?,
+            ))
+        })?;
+        let mut raw_servers = Vec::new();
+        for r in rows {
+            raw_servers.push(r?);
+        }
+        drop(stmt);
+
+        let mut ch_stmt = conn.prepare(
+            "
+            SELECT c.id, c.server_id, c.title, c.topic, c.kind, c.channel_order,
+                   c.unread_count,
+                   COALESCE((SELECT m.body FROM messages m WHERE m.conversation_id = c.id ORDER BY m.created_at_ms DESC LIMIT 1), ''),
+                   c.last_message_at_ms
+            FROM conversations c
+            WHERE c.server_id = ?1
+            ORDER BY CASE c.kind WHEN 'server_text' THEN 0 ELSE 1 END, c.channel_order ASC, c.created_at_ms ASC
+            ",
+        )?;
+        let mut mb_stmt = conn.prepare(
+            "
+            SELECT sm.server_id, sm.node_id,
+                   COALESCE(p.username, i.username, substr(sm.node_id, 1, 8)),
+                   COALESCE(p.display_name, i.display_name, substr(sm.node_id, 1, 8)),
+                   COALESCE(p.avatar_path, i.avatar_path, ''),
+                   COALESCE(p.presence_status, i.presence_status, 'offline'),
+                   COALESCE(p.platform, i.platform, ''),
+                   COALESCE(p.active_game, i.active_game, ''),
+                   sm.role,
+                   sm.joined_at_ms
+            FROM server_members sm
+            LEFT JOIN peers p ON p.node_id = sm.node_id
+            LEFT JOIN identity i ON i.node_id = sm.node_id
+            WHERE sm.server_id = ?1
+            ORDER BY CASE sm.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 WHEN 'moderator' THEN 2 ELSE 3 END, sm.joined_at_ms ASC
+            ",
+        )?;
+
+        let mut out = Vec::with_capacity(raw_servers.len());
+        for (
+            id,
+            name,
+            description,
+            owner_node_id,
+            server_tag,
+            tag_icon,
+            icon_path,
+            banner_path,
+            invite_token,
+            vanity_slug,
+            created_at_ms,
+            updated_at_ms,
+        ) in raw_servers
+        {
+            let ch_rows = ch_stmt.query_map(params![id], |r| {
+                Ok(ServerChannelRecord {
+                    id: r.get(0)?,
+                    server_id: r.get(1)?,
+                    name: r.get(2)?,
+                    topic: r.get(3)?,
+                    kind: r.get(4)?,
+                    position: r.get(5)?,
+                    unread_count: r.get(6)?,
+                    last_message_preview: r.get(7)?,
+                    last_message_at_ms: r.get(8)?,
+                })
+            })?;
+            let mut channels = Vec::new();
+            for ch in ch_rows {
+                channels.push(ch?);
+            }
+
+            let mb_rows = mb_stmt.query_map(params![id], |r| {
+                Ok(ServerMemberRecord {
+                    server_id: r.get(0)?,
+                    node_id: r.get(1)?,
+                    username: r.get(2)?,
+                    display_name: r.get(3)?,
+                    avatar_path: r.get(4)?,
+                    presence_status: r.get(5)?,
+                    platform: r.get(6)?,
+                    active_game: r.get(7)?,
+                    role: r.get(8)?,
+                    joined_at_ms: r.get(9)?,
+                })
+            })?;
+            let mut members = Vec::new();
+            let mut my_role = if owner_node_id == local_node_id {
+                "owner".to_string()
+            } else {
+                "member".to_string()
+            };
+            for mb in mb_rows {
+                let m = mb?;
+                if m.node_id == local_node_id {
+                    my_role = m.role.clone();
+                }
+                members.push(m);
+            }
+            let member_count = members.len() as i64;
+            out.push(ServerRecord {
+                id,
+                name,
+                description,
+                owner_node_id,
+                server_tag,
+                tag_icon,
+                icon_path,
+                banner_path,
+                invite_token,
+                vanity_slug,
+                invite_url: String::new(),
+                member_count,
+                channels,
+                members,
+                my_role,
+                created_at_ms,
+                updated_at_ms,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_channel_messages_since(
+        &self,
+        channel_id: &str,
+        since_ms: i64,
+        limit: i64,
+    ) -> Result<Vec<(String, String, String, Option<String>, String, String, i64)>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "
+            SELECT m.id, m.conversation_id, m.sender_node_id, m.reply_to_id, m.body, m.kind, m.created_at_ms
+            FROM messages m
+            WHERE m.conversation_id = ?1 AND m.created_at_ms > ?2 AND m.kind = 'text'
+            ORDER BY m.created_at_ms ASC
+            LIMIT ?3
+            ",
+        )?;
+        let rows = stmt.query_map(params![channel_id, since_ms, limit], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_wrapped_stats(&self, local_node_id: &str) -> Result<WrappedStats> {
+        let (app_active_seconds, total_call_seconds) = self.get_total_active_seconds()?;
+        let conn = self.conn.lock();
+
+        let total_messages_sent: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE sender_node_id = ?1 AND kind != 'deleted'",
+                params![local_node_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let total_messages_received: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE sender_node_id != ?1 AND kind != 'deleted'",
+                params![local_node_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        let top_friend = conn
+            .query_row(
+                "
+                SELECT p.node_id, p.display_name, p.username, p.avatar_path, COUNT(m.id) AS msg_cnt
+                FROM peers p
+                JOIN conversations c ON c.kind = 'dm' AND c.peer_node_id = p.node_id
+                LEFT JOIN messages m ON m.conversation_id = c.id AND m.kind != 'deleted'
+                GROUP BY p.node_id
+                ORDER BY msg_cnt DESC, p.last_seen_ms DESC
+                LIMIT 1
+                ",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                },
+            )
+            .optional()?
+            .unwrap_or_default();
+
+        let longest_call = conn
+            .query_row(
+                "
+                SELECT MAX(0, COALESCE(cl.ended_at_ms, cl.started_at_ms) - cl.started_at_ms) AS dur_ms,
+                       COALESCE(c.title, 'Encrypted Voice Call')
+                FROM call_logs cl
+                LEFT JOIN conversations c ON c.id = cl.conversation_id
+                ORDER BY dur_ms DESC
+                LIMIT 1
+                ",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+            .unwrap_or((0, String::new()));
+
+        let total_calls_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM call_logs", [], |r| r.get(0))
+            .unwrap_or(0);
+
+        let total_bytes_shared: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(total_bytes), 0) FROM file_transfers WHERE direction = 'send'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let total_bytes_received: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(bytes_transferred), 0) FROM file_transfers WHERE direction = 'recv'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let total_files_shared: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM file_transfers WHERE direction = 'send'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let servers_joined: i64 = conn
+            .query_row("SELECT COUNT(*) FROM servers", [], |r| r.get(0))
+            .unwrap_or(0);
+
+        // Compute most used emoji offline from local reactions + sent text messages.
+        let mut emoji_counts: std::collections::HashMap<String, u64> =
+            std::collections::HashMap::new();
+        {
+            let mut rstmt = conn.prepare(
+                "SELECT emoji, COUNT(*) FROM reactions WHERE reactor_node_id = ?1 GROUP BY emoji",
+            )?;
+            let rrows = rstmt.query_map(params![local_node_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            for row in rrows {
+                if let Ok((em, cnt)) = row {
+                    *emoji_counts.entry(em).or_insert(0) += cnt.max(0) as u64;
+                }
+            }
+        }
+        {
+            let mut mstmt = conn.prepare(
+                "SELECT body FROM messages WHERE sender_node_id = ?1 AND kind = 'text' ORDER BY created_at_ms DESC LIMIT 500",
+            )?;
+            let mrows = mstmt.query_map(params![local_node_id], |r| r.get::<_, String>(0))?;
+            for row in mrows {
+                if let Ok(body) = row {
+                    for ch in body.chars() {
+                        if is_emoji_char(ch) {
+                            *emoji_counts.entry(ch.to_string()).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let (most_used_emoji, most_used_emoji_count) = emoji_counts
+            .into_iter()
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+            .unwrap_or_else(|| (String::new(), 0));
+
+        let member_num: i64 = conn
+            .query_row(
+                "SELECT COALESCE((SELECT member_number FROM identity WHERE id = 1), 1)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(1);
+
+        let earned_badges = compute_earned_badges(
+            member_num.max(1) as u64,
+            total_messages_sent.max(0) as u64,
+            total_call_seconds,
+            total_bytes_shared.max(0) as u64,
+            servers_joined.max(0) as u64,
+        );
+
+        Ok(WrappedStats {
+            total_messages_sent: total_messages_sent.max(0) as u64,
+            total_messages_received: total_messages_received.max(0) as u64,
+            top_friend_node_id: top_friend.0,
+            top_friend_name: top_friend.1,
+            top_friend_username: top_friend.2,
+            top_friend_avatar_path: top_friend.3,
+            top_friend_message_count: top_friend.4.max(0) as u64,
+            longest_call_seconds: (longest_call.0.max(0) as u64) / 1000,
+            longest_call_title: longest_call.1,
+            total_call_seconds,
+            total_calls_count: total_calls_count.max(0) as u64,
+            app_active_seconds,
+            most_used_emoji,
+            most_used_emoji_count,
+            total_bytes_shared: total_bytes_shared.max(0) as u64,
+            total_bytes_received: total_bytes_received.max(0) as u64,
+            total_files_shared: total_files_shared.max(0) as u64,
+            servers_joined: servers_joined.max(0) as u64,
+            earned_badges,
+        })
+    }
+}
+
+fn row_to_peer_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<PeerRecord> {
+    let status: String = r.get(9)?;
+    let badges_raw: String = r.get(12)?;
+    Ok(PeerRecord {
+        node_id: r.get(0)?,
+        x25519_pub: r.get(1)?,
+        member_number: r.get::<_, i64>(2)?.max(0) as u64,
+        username: r.get(3)?,
+        display_name: r.get(4)?,
+        pronouns: r.get(5)?,
+        bio: r.get(6)?,
+        accent_color: r.get(7)?,
+        platform: r.get(8)?,
+        presence_status: status.clone(),
+        custom_status: r.get(10)?,
+        active_game: r.get(11)?,
+        badges: parse_badges_json(&badges_raw),
+        show_hours_badge: r.get::<_, i64>(13)? > 0,
+        active_hours_tenths: r.get::<_, i64>(14)?.max(0) as u64,
+        game_playtime_tag: r.get(15)?,
+        active_server_id: r.get(16)?,
+        server_tag: r.get(17)?,
+        server_tag_icon: r.get(18)?,
+        avatar_path: r.get(19)?,
+        banner_path: r.get(20)?,
+        joined_at_ms: r.get(21)?,
+        last_seen_ms: r.get(22)?,
+        relay_url: r.get(23)?,
+        is_online: status != "offline",
+        is_blocked: r.get::<_, i64>(24)? > 0,
+        friend_status: r.get(25)?,
+    })
+}
+
+fn parse_badges_json(raw: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
+}
+
+fn is_emoji_char(ch: char) -> bool {
+    let cp = ch as u32;
+    (0x1F300..=0x1FAFF).contains(&cp)
+        || (0x2600..=0x27BF).contains(&cp)
+        || matches!(ch, '❤' | '⭐' | '⚡' | '✨')
+}
+
+pub fn compute_earned_badges(
+    member_number: u64,
+    messages_sent: u64,
+    call_seconds: u64,
+    bytes_shared: u64,
+    servers_joined: u64,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if member_number <= 10 {
+        out.push("early_node".to_string());
+    }
+    if messages_sent >= 100 {
+        out.push("chatter_100".to_string());
+    }
+    if call_seconds >= 3600 {
+        out.push("voice_1h".to_string());
+    }
+    if bytes_shared >= 50 * 1024 * 1024 {
+        out.push("sharer_50mb".to_string());
+    }
+    if servers_joined >= 1 {
+        out.push("server_creator".to_string());
+    }
+    out
 }
 
 /// Canonical deterministic DM conversation ID independent of sender/receiver order.

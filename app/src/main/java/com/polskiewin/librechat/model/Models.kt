@@ -12,8 +12,18 @@ data class LocalProfile(
     @SerialName("display_name") val displayName: String = "",
     @SerialName("pronouns") val pronouns: String = "",
     @SerialName("bio") val bio: String = "",
+    @SerialName("accent_color") val accentColor: String = "",
+    @SerialName("platform") val platform: String = "Mobile",
     @SerialName("presence_status") val presenceStatus: String = "online",
     @SerialName("custom_status") val customStatus: String = "",
+    @SerialName("active_game") val activeGame: String = "",
+    @SerialName("badges") val badges: List<String> = emptyList(),
+    @SerialName("show_hours_badge") val showHoursBadge: Boolean = true,
+    @SerialName("active_hours_tenths") val activeHoursTenths: Long = 0L,
+    @SerialName("game_playtime_tag") val gamePlaytimeTag: String = "",
+    @SerialName("active_server_id") val activeServerId: String = "",
+    @SerialName("server_tag") val serverTag: String = "",
+    @SerialName("server_tag_icon") val serverTagIcon: String = "",
     @SerialName("avatar_path") val avatarPath: String = "",
     @SerialName("banner_path") val bannerPath: String = "",
     @SerialName("joined_at_ms") val joinedAtMs: Long = 0L,
@@ -29,8 +39,18 @@ data class PeerRecord(
     @SerialName("display_name") val displayName: String,
     @SerialName("pronouns") val pronouns: String = "",
     @SerialName("bio") val bio: String = "",
+    @SerialName("accent_color") val accentColor: String = "",
+    @SerialName("platform") val platform: String = "",
     @SerialName("presence_status") val presenceStatus: String = "offline",
     @SerialName("custom_status") val customStatus: String = "",
+    @SerialName("active_game") val activeGame: String = "",
+    @SerialName("badges") val badges: List<String> = emptyList(),
+    @SerialName("show_hours_badge") val showHoursBadge: Boolean = true,
+    @SerialName("active_hours_tenths") val activeHoursTenths: Long = 0L,
+    @SerialName("game_playtime_tag") val gamePlaytimeTag: String = "",
+    @SerialName("active_server_id") val activeServerId: String = "",
+    @SerialName("server_tag") val serverTag: String = "",
+    @SerialName("server_tag_icon") val serverTagIcon: String = "",
     @SerialName("avatar_path") val avatarPath: String = "",
     @SerialName("banner_path") val bannerPath: String = "",
     @SerialName("joined_at_ms") val joinedAtMs: Long = 0L,
@@ -58,6 +78,8 @@ data class ConversationSummary(
     @SerialName("topic") val topic: String = "",
     @SerialName("peer_node_id") val peerNodeId: String = "",
     @SerialName("invite_code") val inviteCode: String = "",
+    @SerialName("server_id") val serverId: String = "",
+    @SerialName("channel_order") val channelOrder: Long = 0L,
     @SerialName("member_count") val memberCount: Long = 1L,
     @SerialName("last_message_preview") val lastMessagePreview: String = "",
     @SerialName("last_message_at_ms") val lastMessageAtMs: Long = 0L,
@@ -77,6 +99,11 @@ data class MessageRecord(
     @SerialName("conversation_id") val conversationId: String,
     @SerialName("sender_node_id") val senderNodeId: String,
     @SerialName("sender_name") val senderName: String,
+    @SerialName("sender_platform") val senderPlatform: String = "",
+    @SerialName("sender_server_tag") val senderServerTag: String = "",
+    @SerialName("sender_server_tag_icon") val senderServerTagIcon: String = "",
+    @SerialName("sender_badges") val senderBadges: List<String> = emptyList(),
+    @SerialName("sender_accent_color") val senderAccentColor: String = "",
     @SerialName("reply_to_id") val replyToId: String? = null,
     @SerialName("reply_preview") val replyPreview: String? = null,
     @SerialName("body") val body: String,
@@ -92,6 +119,105 @@ data class MessageRecord(
     @SerialName("created_at_ms") val createdAtMs: Long = 0L,
     @SerialName("reactions") val reactions: List<ReactionSummary> = emptyList(),
     @SerialName("is_sender_blocked") val isSenderBlocked: Boolean = false,
+)
+
+@Serializable
+data class ServerChannelRecord(
+    @SerialName("id") val id: String,
+    @SerialName("server_id") val serverId: String,
+    @SerialName("name") val name: String,
+    @SerialName("topic") val topic: String = "",
+    @SerialName("kind") val kind: String = "server_text",
+    @SerialName("position") val position: Long = 0L,
+    @SerialName("unread_count") val unreadCount: Long = 0L,
+    @SerialName("last_message_preview") val lastMessagePreview: String = "",
+    @SerialName("last_message_at_ms") val lastMessageAtMs: Long = 0L,
+)
+
+@Serializable
+data class ServerMemberRecord(
+    @SerialName("server_id") val serverId: String,
+    @SerialName("node_id") val nodeId: String,
+    @SerialName("username") val username: String = "",
+    @SerialName("display_name") val displayName: String = "",
+    @SerialName("avatar_path") val avatarPath: String = "",
+    @SerialName("presence_status") val presenceStatus: String = "offline",
+    @SerialName("platform") val platform: String = "",
+    @SerialName("active_game") val activeGame: String = "",
+    @SerialName("role") val role: String = "member",
+    @SerialName("joined_at_ms") val joinedAtMs: Long = 0L,
+)
+
+@Serializable
+data class ServerRecord(
+    @SerialName("id") val id: String,
+    @SerialName("name") val name: String,
+    @SerialName("description") val description: String = "",
+    @SerialName("owner_node_id") val ownerNodeId: String = "",
+    @SerialName("server_tag") val serverTag: String = "",
+    @SerialName("tag_icon") val tagIcon: String = "",
+    @SerialName("icon_path") val iconPath: String = "",
+    @SerialName("banner_path") val bannerPath: String = "",
+    @SerialName("invite_token") val inviteToken: String = "",
+    @SerialName("vanity_slug") val vanitySlug: String = "",
+    @SerialName("invite_url") val inviteUrl: String = "",
+    @SerialName("member_count") val memberCount: Long = 1L,
+    @SerialName("channels") val channels: List<ServerChannelRecord> = emptyList(),
+    @SerialName("members") val members: List<ServerMemberRecord> = emptyList(),
+    @SerialName("my_role") val myRole: String = "member",
+    @SerialName("created_at_ms") val createdAtMs: Long = 0L,
+    @SerialName("updated_at_ms") val updatedAtMs: Long = 0L,
+)
+
+@Serializable
+data class ChannelCreateSpec(
+    @SerialName("name") val name: String,
+    @SerialName("topic") val topic: String = "",
+    @SerialName("kind") val kind: String = "server_text",
+)
+
+@Serializable
+data class WrappedStats(
+    @SerialName("total_messages_sent") val totalMessagesSent: Long = 0L,
+    @SerialName("total_messages_received") val totalMessagesReceived: Long = 0L,
+    @SerialName("top_friend_node_id") val topFriendNodeId: String = "",
+    @SerialName("top_friend_name") val topFriendName: String = "",
+    @SerialName("top_friend_username") val topFriendUsername: String = "",
+    @SerialName("top_friend_avatar_path") val topFriendAvatarPath: String = "",
+    @SerialName("top_friend_message_count") val topFriendMessageCount: Long = 0L,
+    @SerialName("longest_call_seconds") val longestCallSeconds: Long = 0L,
+    @SerialName("longest_call_title") val longestCallTitle: String = "",
+    @SerialName("total_call_seconds") val totalCallSeconds: Long = 0L,
+    @SerialName("total_calls_count") val totalCallsCount: Long = 0L,
+    @SerialName("app_active_seconds") val appActiveSeconds: Long = 0L,
+    @SerialName("most_used_emoji") val mostUsedEmoji: String = "",
+    @SerialName("most_used_emoji_count") val mostUsedEmojiCount: Long = 0L,
+    @SerialName("total_bytes_shared") val totalBytesShared: Long = 0L,
+    @SerialName("total_bytes_received") val totalBytesReceived: Long = 0L,
+    @SerialName("total_files_shared") val totalFilesShared: Long = 0L,
+    @SerialName("servers_joined") val serversJoined: Long = 0L,
+    @SerialName("earned_badges") val earnedBadges: List<String> = emptyList(),
+)
+
+@Serializable
+data class DeepLinkInvitePreview(
+    @SerialName("kind") val kind: String,
+    @SerialName("node_id") val nodeId: String = "",
+    @SerialName("server_id") val serverId: String = "",
+    @SerialName("title") val title: String = "",
+    @SerialName("subtitle") val subtitle: String = "",
+    @SerialName("server_tag") val serverTag: String = "",
+    @SerialName("tag_icon") val tagIcon: String = "",
+    @SerialName("vanity_slug") val vanitySlug: String = "",
+    @SerialName("raw_input") val rawInput: String = "",
+)
+
+@Serializable
+data class InviteAcceptResult(
+    @SerialName("kind") val kind: String,
+    @SerialName("peer") val peer: PeerRecord? = null,
+    @SerialName("server") val server: ServerRecord? = null,
+    @SerialName("conversation") val conversation: ConversationSummary? = null,
 )
 
 data class TransferSpeedState(

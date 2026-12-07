@@ -2,12 +2,19 @@ package com.polskiewin.librechat.util
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.net.Uri
+import android.os.Build
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 data class StagedLocalFile(
     val path: String,
@@ -17,6 +24,9 @@ data class StagedLocalFile(
 )
 
 object MediaIntentHelper {
+    private const val MAX_IMAGE_INPUT_BYTES = 10L * 1024L * 1024L
+    private const val MAX_IMAGE_SOURCE_DIM = 4096
+
     fun stageUriToCache(context: Context, uri: Uri, subdir: String = "outgoing"): StagedLocalFile? {
         val resolver = context.contentResolver
         var displayName = "attachment"
@@ -61,8 +71,145 @@ object MediaIntentHelper {
         )
     }
 
+    /**
+     * Downsamples and compresses profile/server avatars & banners to compact `.webp` files
+     * so RAM and P2P metadata storage stay tiny.
+     */
+    fun compressImageToWebp(
+        context: Context,
+        uri: Uri,
+        subdir: String = "banners",
+        maxWidth: Int = 1280,
+        maxHeight: Int = 480,
+        maxBytes: Int = 260 * 1024,
+    ): StagedLocalFile? {
+        val decoded: Bitmap = decodeDownsampledBitmap(context, uri, maxWidth, maxHeight) ?: return null
+        var working = decoded
+        try {
+            val w = working.width.coerceAtLeast(1)
+            val h = working.height.coerceAtLeast(1)
+            if (w > maxWidth || h > maxHeight) {
+                val ratio = minOf(maxWidth.toFloat() / w, maxHeight.toFloat() / h)
+                val targetW = (w * ratio).roundToInt().coerceAtLeast(1)
+                val targetH = (h * ratio).roundToInt().coerceAtLeast(1)
+                val scaled = Bitmap.createScaledBitmap(working, targetW, targetH, true)
+                if (scaled !== working) {
+                    working.recycle()
+                    working = scaled
+                }
+            }
+
+            @Suppress("DEPRECATION")
+            val format = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Bitmap.CompressFormat.WEBP_LOSSY
+            } else {
+                Bitmap.CompressFormat.WEBP
+            }
+
+            val baos = ByteArrayOutputStream()
+            var chosenBytes = ByteArray(0)
+            for (quality in intArrayOf(86, 72, 58, 44, 32)) {
+                baos.reset()
+                working.compress(format, quality, baos)
+                chosenBytes = baos.toByteArray()
+                if (chosenBytes.size <= maxBytes) break
+            }
+
+            val targetDir = File(context.filesDir, "media/$subdir").apply { mkdirs() }
+            val outFile = File(targetDir, "${System.currentTimeMillis()}_img.webp")
+            FileOutputStream(outFile).use { it.write(chosenBytes) }
+            return StagedLocalFile(
+                path = outFile.absolutePath,
+                fileName = outFile.name,
+                mimeType = "image/webp",
+                sizeBytes = chosenBytes.size.toLong()
+            )
+        } finally {
+            if (!working.isRecycled) {
+                working.recycle()
+            }
+        }
+    }
+
+    private fun decodeDownsampledBitmap(
+        context: Context,
+        uri: Uri,
+        maxWidth: Int,
+        maxHeight: Int,
+    ): Bitmap? {
+        val resolver = context.contentResolver
+        val reportedBytes = runCatching {
+            resolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+        }.getOrDefault(-1L)
+        if (reportedBytes > MAX_IMAGE_INPUT_BYTES) {
+            AppFileLogger.w("Media", "Rejected image exceeding 10MB limit: ${reportedBytes}B")
+            return null
+        }
+
+        // Always inspect dimensions via inJustDecodeBounds before allocating any pixel buffer.
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        runCatching {
+            resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        }
+        val srcW = bounds.outWidth
+        val srcH = bounds.outHeight
+        if (srcW <= 0 || srcH <= 0 || srcW > MAX_IMAGE_SOURCE_DIM || srcH > MAX_IMAGE_SOURCE_DIM) {
+            AppFileLogger.w("Media", "Rejected invalid/oversized image dimensions: ${srcW}x${srcH}")
+            return null
+        }
+
+        var sampleSize = 1
+        while ((srcW / sampleSize) > maxWidth || (srcH / sampleSize) > maxHeight) {
+            sampleSize *= 2
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            return try {
+                val src = ImageDecoder.createSource(resolver, uri)
+                ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
+                    val sw = info.size.width.coerceAtLeast(1)
+                    val sh = info.size.height.coerceAtLeast(1)
+                    if (sw > MAX_IMAGE_SOURCE_DIM || sh > MAX_IMAGE_SOURCE_DIM) {
+                        throw IllegalArgumentException("Image exceeds maximum safe dimensions")
+                    }
+                    if (sw > maxWidth || sh > maxHeight) {
+                        val ratio = minOf(maxWidth.toFloat() / sw, maxHeight.toFloat() / sh)
+                        decoder.setTargetSize(
+                            (sw * ratio).roundToInt().coerceAtLeast(1),
+                            (sh * ratio).roundToInt().coerceAtLeast(1)
+                        )
+                    }
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                }
+            } catch (_: OutOfMemoryError) {
+                null
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = max(1, sampleSize)
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        return try {
+            resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+        } catch (_: OutOfMemoryError) {
+            null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     fun openLocalFileIntent(context: Context, localPath: String, mimeType: String?): Boolean {
         val file = File(localPath)
+        val lower = runCatching { file.canonicalPath.lowercase() }.getOrDefault(localPath.lowercase())
+        if (lower.contains("/librechat_core/") || lower.contains("/databases/") ||
+            lower.contains("/shared_prefs/") || lower.endsWith(".db") ||
+            lower.endsWith(".key") || lower.endsWith(".enc")
+        ) {
+            return false
+        }
         if (!file.exists()) return false
         val uri = FileProvider.getUriForFile(
             context,
@@ -90,6 +237,7 @@ object MediaIntentHelper {
         if (ext == "pdf") return "application/pdf"
         if (ext == "mp4") return "video/mp4"
         if (ext == "mp3") return "audio/mpeg"
+        if (ext == "webp") return "image/webp"
         return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
     }
 

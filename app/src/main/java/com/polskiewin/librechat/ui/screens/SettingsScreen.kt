@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.FileOpen
@@ -66,6 +67,7 @@ fun SettingsScreen(
     hideIp: Boolean,
     onToggleHideIp: (Boolean) -> Unit,
     onUnblockPeer: (String) -> Unit,
+    onOpenWrapped: () -> Unit,
     onBack: () -> Unit,
     onShowMessage: (String) -> Unit,
 ) {
@@ -231,6 +233,20 @@ fun SettingsScreen(
                         }
                     }
 
+                    if (themeSpec.securityWarnings.isNotEmpty() && themeError.isNullOrBlank()) {
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = MaterialTheme.colorScheme.secondaryContainer
+                        ) {
+                            Text(
+                                text = "Theme security guard: ${themeSpec.securityWarnings.joinToString(" • ")}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        }
+                    }
+
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Button(
                             onClick = { exportTemplateLauncher.launch("theme_template.json") },
@@ -294,6 +310,76 @@ fun SettingsScreen(
                         Icon(Icons.Rounded.Code, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text("Create & Activate Local App-Folder theme.json")
+                    }
+
+                    Surface(
+                        shape = MaterialTheme.shapes.large,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "Reduce Animations",
+                                    style = MaterialTheme.typography.titleSmallEmphasized
+                                )
+                                Text(
+                                    text = "Replaces spring and card transitions with instant snaps across the UI.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = themeSpec.reduceAnimations,
+                                onCheckedChange = { enabled ->
+                                    LibreThemeManager.setReduceAnimations(context, enabled)
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 100% Local Offline LibreCord Wrapped Card
+            Card(
+                onClick = onOpenWrapped,
+                shape = MaterialTheme.shapes.extraLarge,
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(18.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.size(28.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "LibreCord Wrapped",
+                            style = MaterialTheme.typography.titleMediumEmphasized,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                        Text(
+                            text = "100% offline SQLite stats: messages, top friend, longest call, top emoji & MB shared",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                        )
                     }
                 }
             }

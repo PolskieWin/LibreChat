@@ -12,6 +12,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -116,10 +117,15 @@ import com.polskiewin.librechat.model.TransferSpeedState
 import com.polskiewin.librechat.ui.components.ExpressiveMediaAttachmentCard
 import com.polskiewin.librechat.ui.components.ExpressivePeerAvatar
 import com.polskiewin.librechat.ui.components.FullUnicodeEmojiSheet
+import com.polskiewin.librechat.ui.components.PlatformIndicatorIcon
+import com.polskiewin.librechat.ui.components.ProfileBadgesRow
+import com.polskiewin.librechat.ui.components.ServerTagPill
 import com.polskiewin.librechat.ui.components.copyToClipboard
+import com.polskiewin.librechat.ui.components.formatPresenceLine
+import com.polskiewin.librechat.ui.components.parseHexColorOrNull
 import com.polskiewin.librechat.ui.components.presenceStatusColor
-import com.polskiewin.librechat.ui.components.presenceStatusLabel
 import com.polskiewin.librechat.ui.theme.LibreChatPalette
+import com.polskiewin.librechat.ui.theme.LocalLibreThemeSpec
 import com.polskiewin.librechat.util.MediaIntentHelper
 import com.polskiewin.librechat.util.StagedLocalFile
 import java.text.SimpleDateFormat
@@ -156,6 +162,7 @@ fun ChatConversationScreen(
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     val uiScope = rememberCoroutineScope()
+    val reduceAnim = LocalLibreThemeSpec.current.reduceAnimations
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val listState = rememberLazyListState()
     var composerText by remember { mutableStateOf("") }
@@ -199,7 +206,7 @@ fun ChatConversationScreen(
                             if (peer != null) onInspectPeer(peer)
                         }
                     ) {
-                        if (conversation.kind == "group") {
+                        if (conversation.kind == "group" || conversation.kind == "server_text" || conversation.kind == "server_voice") {
                             Surface(
                                 shape = MaterialTheme.shapes.medium,
                                 color = MaterialTheme.colorScheme.tertiaryContainer,
@@ -224,10 +231,21 @@ fun ChatConversationScreen(
                             )
                         }
                         Text(
-                            text = conversation.title,
+                            text = if (conversation.kind == "server_text") "#${conversation.title}" else conversation.title,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
                         )
+                        if (peer != null) {
+                            ServerTagPill(
+                                tag = peer.serverTag,
+                                icon = peer.serverTagIcon,
+                                accentColorHex = peer.accentColor
+                            )
+                            if (peer.isOnline) {
+                                PlatformIndicatorIcon(platform = peer.platform)
+                            }
+                        }
                     }
                 },
                 subtitle = {
@@ -237,12 +255,17 @@ fun ChatConversationScreen(
                                 ?: if (typingPeerIds.size == 1) "Peer" else "${typingPeerIds.size} people"
                             "$who is typing..."
                         }
+                        conversation.kind == "server_text" || conversation.kind == "server_voice" -> {
+                            conversation.topic.ifBlank { "${conversation.member_count_label()} · P2P Server Channel" }
+                        }
                         conversation.kind == "group" -> "${conversation.member_count_label()} · Encrypted Group"
                         peer?.isBlocked == true -> "Blocked user"
-                        peer != null -> buildString {
-                            append(presenceStatusLabel(peer.presenceStatus))
-                            if (peer.customStatus.isNotBlank()) append(" · ${peer.customStatus}")
-                        }
+                        peer != null -> formatPresenceLine(
+                            presenceStatus = peer.presenceStatus,
+                            customStatus = peer.customStatus,
+                            activeGame = peer.activeGame,
+                            platform = peer.platform
+                        )
                         else -> "Offline-first Encrypted"
                     }
                     Row(
@@ -336,7 +359,7 @@ fun ChatConversationScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = "Size: ${MediaIntentHelper.formatBytes(stagedUpload.sizeBytes)} · Ready to stream BLAKE3 chunks",
+                                        text = "Size: ${MediaIntentHelper.formatBytes(stagedUpload.sizeBytes)} · Uncapped BLAKE3 P2P",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f)
                                     )
@@ -441,15 +464,17 @@ fun ChatConversationScreen(
                                 composerText = ""
                                 onTypingChanged(false)
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                uiScope.launch {
-                                    sendButtonScale.snapTo(1.22f)
-                                    sendButtonScale.animateTo(
-                                        1f,
-                                        spring(
-                                            dampingRatio = Spring.DampingRatioMediumBouncy,
-                                            stiffness = Spring.StiffnessMedium
+                                if (!reduceAnim) {
+                                    uiScope.launch {
+                                        sendButtonScale.snapTo(1.22f)
+                                        sendButtonScale.animateTo(
+                                            1f,
+                                            spring(
+                                                dampingRatio = Spring.DampingRatioMediumBouncy,
+                                                stiffness = Spring.StiffnessMedium
+                                            )
                                         )
-                                    )
+                                    }
                                 }
                                 if (stagedUpload != null) {
                                     onConfirmSendStagedFile(text)
@@ -514,7 +539,7 @@ fun ChatConversationScreen(
                             deleteAttachmentToo = msg.mediaTransferId != null
                             actionTargetMessage = msg
                         },
-                        modifier = Modifier.animateItem()
+                        modifier = if (reduceAnim) Modifier else Modifier.animateItem()
                     )
                 }
             }
@@ -840,19 +865,20 @@ private fun ExpressiveMessageBubble(
 ) {
     val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
+    val reduceAnim = LocalLibreThemeSpec.current.reduceAnimations
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val pressScale by animateFloatAsState(
-        targetValue = if (isPressed) 0.94f else 1f,
-        animationSpec = spring(
+        targetValue = if (isPressed && !reduceAnim) 0.94f else 1f,
+        animationSpec = if (reduceAnim) snap() else spring(
             dampingRatio = Spring.DampingRatioMediumBouncy,
             stiffness = Spring.StiffnessMedium
         ),
         label = "msgPressScale"
     )
     val holdBounce = remember { Animatable(1f) }
-    val isFreshMessage = remember(msg.id) {
-        System.currentTimeMillis() - msg.createdAtMs in 0L..4_000L
+    val isFreshMessage = remember(msg.id, reduceAnim) {
+        !reduceAnim && (System.currentTimeMillis() - msg.createdAtMs in 0L..4_000L)
     }
     val entranceScale = remember(msg.id) { Animatable(if (isFreshMessage) 0.86f else 1f) }
     val entranceAlpha = remember(msg.id) { Animatable(if (isFreshMessage) 0f else 1f) }
@@ -938,12 +964,31 @@ private fun ExpressiveMessageBubble(
         horizontalAlignment = if (isMine) Alignment.End else Alignment.Start
     ) {
         if (!isMine && !groupedAbove) {
-            Text(
-                text = msg.senderName,
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.padding(start = 10.dp, bottom = 2.dp)
-            )
+            val senderNameTint = parseHexColorOrNull(msg.senderAccentColor)
+                ?: MaterialTheme.colorScheme.primary
+            Row(
+                modifier = Modifier.padding(start = 10.dp, bottom = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Text(
+                    text = msg.senderName,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = senderNameTint
+                )
+                ServerTagPill(
+                    tag = msg.senderServerTag,
+                    icon = msg.senderServerTagIcon,
+                    accentColorHex = msg.senderAccentColor
+                )
+                PlatformIndicatorIcon(platform = msg.senderPlatform, size = 12.dp)
+                if (msg.senderBadges.isNotEmpty()) {
+                    ProfileBadgesRow(
+                        badges = msg.senderBadges,
+                        compact = true
+                    )
+                }
+            }
         }
 
         Surface(
@@ -962,15 +1007,17 @@ private fun ExpressiveMessageBubble(
                     },
                     onLongClick = {
                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                        scope.launch {
-                            holdBounce.snapTo(1.06f)
-                            holdBounce.animateTo(
-                                1f,
-                                spring(
-                                    dampingRatio = Spring.DampingRatioMediumBouncy,
-                                    stiffness = Spring.StiffnessLow
+                        if (!reduceAnim) {
+                            scope.launch {
+                                holdBounce.snapTo(1.06f)
+                                holdBounce.animateTo(
+                                    1f,
+                                    spring(
+                                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                                        stiffness = Spring.StiffnessLow
+                                    )
                                 )
-                            )
+                            }
                         }
                         onLongPressMenu()
                     }

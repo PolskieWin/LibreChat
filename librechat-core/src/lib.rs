@@ -1,8 +1,10 @@
 pub mod crypto;
+pub mod diag_log;
 pub mod engine;
 pub mod error;
 pub mod network;
 pub mod storage;
+pub mod theme;
 pub mod transfer;
 pub mod voice;
 pub mod wire;
@@ -49,8 +51,18 @@ mod tests {
             display_name: "Alice".into(),
             pronouns: "she/her".into(),
             bio: "Sovereign P2P builder".into(),
+            accent_color: "#D2BCFF".into(),
+            platform: "Mobile".into(),
             presence_status: "online".into(),
             custom_status: "Coding Rust".into(),
+            active_game: "Geometry Dash".into(),
+            badges: vec!["sword".into(), "controller".into()],
+            show_hours_badge: true,
+            active_hours_tenths: 42,
+            game_playtime_tag: "GD · 120h".into(),
+            active_server_id: "srv:1".into(),
+            server_tag: "GD".into(),
+            server_tag_icon: "⚡".into(),
             joined_at_ms: 1700000000000,
             updated_at_ms: 1700000000001,
             avatar_blake3: String::new(),
@@ -100,8 +112,18 @@ mod tests {
             display_name: "Alice".into(),
             pronouns: "they/them".into(),
             bio: "Zero telemetry".into(),
+            accent_color: "#5CE6B0".into(),
+            platform: "Desktop".into(),
             presence_status: "online".into(),
             custom_status: "In Mesh".into(),
+            active_game: String::new(),
+            badges: vec!["monitor".into()],
+            show_hours_badge: true,
+            active_hours_tenths: 0,
+            game_playtime_tag: String::new(),
+            active_server_id: String::new(),
+            server_tag: String::new(),
+            server_tag_icon: String::new(),
             avatar_path: String::new(),
             banner_path: String::new(),
             joined_at_ms: 12345,
@@ -258,8 +280,18 @@ mod tests {
             display_name: "Bob".into(),
             pronouns: String::new(),
             bio: String::new(),
+            accent_color: String::new(),
+            platform: "Mobile".into(),
             presence_status: "online".into(),
             custom_status: "Playing GD".into(),
+            active_game: "Geometry Dash".into(),
+            badges: vec!["controller".into()],
+            show_hours_badge: true,
+            active_hours_tenths: 10,
+            game_playtime_tag: "GD · 80h".into(),
+            active_server_id: String::new(),
+            server_tag: "GD".into(),
+            server_tag_icon: "⚡".into(),
             avatar_path: String::new(),
             banner_path: String::new(),
             joined_at_ms: 100,
@@ -274,17 +306,33 @@ mod tests {
         assert_eq!(bob_stored.member_number, 2);
 
         // Signed presence heartbeat roundtrip
-        let hb = alice.sign_presence_heartbeat("dnd".into(), "Playing GD".into(), 5555);
+        let hb = alice.sign_presence_heartbeat(
+            "dnd".into(),
+            "Playing GD".into(),
+            "Mobile".into(),
+            "Geometry Dash".into(),
+            5555,
+        );
         if let EphemeralDatagram::PresenceHeartbeat {
             sender_node_id,
             status,
             custom_status,
+            platform,
+            active_game,
             sent_at_ms,
             signature,
         } = &hb
         {
-            verify_presence_heartbeat(sender_node_id, status, custom_status, *sent_at_ms, signature)
-                .unwrap();
+            verify_presence_heartbeat(
+                sender_node_id,
+                status,
+                custom_status,
+                platform,
+                active_game,
+                *sent_at_ms,
+                signature,
+            )
+            .unwrap();
         } else {
             panic!("expected presence heartbeat");
         }
@@ -494,8 +542,18 @@ mod tests {
             display_name: "Peer 1".into(),
             pronouns: String::new(),
             bio: String::new(),
+            accent_color: String::new(),
+            platform: String::new(),
             presence_status: "online".into(),
             custom_status: String::new(),
+            active_game: String::new(),
+            badges: Vec::new(),
+            show_hours_badge: true,
+            active_hours_tenths: 0,
+            game_playtime_tag: String::new(),
+            active_server_id: String::new(),
+            server_tag: String::new(),
+            server_tag_icon: String::new(),
             avatar_path: String::new(),
             banner_path: String::new(),
             joined_at_ms: 10,
@@ -516,8 +574,18 @@ mod tests {
             display_name: "Peer 1 Renamed".into(),
             pronouns: String::new(),
             bio: String::new(),
+            accent_color: String::new(),
+            platform: String::new(),
             presence_status: "online".into(),
             custom_status: String::new(),
+            active_game: String::new(),
+            badges: Vec::new(),
+            show_hours_badge: true,
+            active_hours_tenths: 0,
+            game_playtime_tag: String::new(),
+            active_server_id: String::new(),
+            server_tag: String::new(),
+            server_tag_icon: String::new(),
             avatar_path: String::new(),
             banner_path: String::new(),
             joined_at_ms: 10,
@@ -608,5 +676,379 @@ mod tests {
         assert!(reopened.forward_message(&sent_txt.id, &g2.id).is_err());
 
         reopened.shutdown();
+    }
+
+    #[test]
+    fn bugpatch1_servers_tags_invites_badges_and_wrapped_stats() {
+        let dir = tempdir().unwrap();
+        let cb: crate::network::EventCallback = std::sync::Arc::new(|_| {});
+        let engine = crate::engine::LibreChatEngine::initialize(dir.path(), cb).unwrap();
+        engine
+            .sign_up("polskie", "Polskie", "secret123", "he/him", "P2P")
+            .unwrap();
+
+        // Reject > 4 char server tag
+        assert!(engine
+            .create_server("Too Long Tag", "", "ABCDE", "⚡", "", "", "", vec![], vec![])
+            .is_err());
+
+        let srv = engine
+            .create_server(
+                "GD Sovereign",
+                "Zero paywall community",
+                "gd",
+                "⚡",
+                "gd-hub",
+                "",
+                "",
+                vec![crate::engine::ChannelCreateSpec {
+                    name: "levels".into(),
+                    topic: "Share levels".into(),
+                    kind: "server_text".into(),
+                }],
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(srv.server_tag, "GD");
+        assert_eq!(srv.tag_icon, "⚡");
+        assert_eq!(srv.vanity_slug, "gd-hub");
+        assert!(srv.invite_url.starts_with("https://polskiewin.github.io/librecord/invite/gd-hub#"));
+        assert!(srv.channels.iter().any(|c| c.name == "general" && c.kind == "server_text"));
+        assert!(srv.channels.iter().any(|c| c.name == "clips" && c.kind == "server_text"));
+        assert!(srv.channels.iter().any(|c| c.name == "voice" && c.kind == "server_voice"));
+        assert!(srv.channels.iter().any(|c| c.name == "levels"));
+
+        let preview = engine.parse_deep_link_invite(&srv.invite_url).unwrap();
+        assert_eq!(preview.kind, "server");
+        assert_eq!(preview.server_id, srv.id);
+        assert_eq!(preview.server_tag, "GD");
+
+        let peer_link = engine.build_my_invite_url("polskie-dev").unwrap();
+        assert!(peer_link.starts_with("https://polskiewin.github.io/librecord/invite/polskie-dev#"));
+        let peer_preview = engine.parse_deep_link_invite(&peer_link).unwrap();
+        assert_eq!(peer_preview.kind, "peer");
+
+        // Update profile with accent color, badges, active server tag, playtime tag
+        let updated_prof = engine
+            .update_profile(
+                "Polskie",
+                "he/him",
+                "P2P",
+                "#5ce6b0",
+                vec!["sword".into(), "controller".into(), "monitor".into()],
+                true,
+                "GD · 420h",
+                &srv.id,
+                "",
+                "",
+            )
+            .unwrap();
+        assert_eq!(updated_prof.accent_color, "#5CE6B0");
+        assert_eq!(updated_prof.server_tag, "GD");
+        assert_eq!(updated_prof.server_tag_icon, "⚡");
+        assert_eq!(updated_prof.badges.len(), 3);
+
+        // Presence + active game
+        let pres = engine
+            .set_presence_status("online", "Grinding extremes", "Geometry Dash")
+            .unwrap();
+        assert_eq!(pres.active_game, "Geometry Dash");
+
+        // Post messages + emoji reactions + activity pulse -> verify offline WrappedStats
+        let ch_id = srv.channels[0].id.clone();
+        let m1 = engine.send_message(&ch_id, "GG! 🔥🔥", None).unwrap();
+        engine.toggle_reaction(&ch_id, &m1.id, "🔥").unwrap();
+        let active_secs = engine.record_activity_pulse(120).unwrap();
+        assert_eq!(active_secs, 120);
+
+        let wrapped = engine.get_wrapped_stats().unwrap();
+        assert_eq!(wrapped.total_messages_sent, 1);
+        assert_eq!(wrapped.most_used_emoji, "🔥");
+        assert_eq!(wrapped.most_used_emoji_count, 3);
+        assert_eq!(wrapped.app_active_seconds, 120);
+        assert_eq!(wrapped.servers_joined, 1);
+        assert!(wrapped.earned_badges.contains(&"early_node".to_string()));
+        assert!(wrapped.earned_badges.contains(&"server_creator".to_string()));
+
+        // Verify signed server manifest + role update cryptography
+        let owner = SovereignIdentity::generate().unwrap();
+        let member = SovereignIdentity::generate().unwrap();
+        let signed_manifest = owner.sign_server_manifest(crate::wire::SignedServerManifest {
+            server_id: "srv:test".into(),
+            name: "Test".into(),
+            description: String::new(),
+            owner_node_id: [0; 32],
+            owner_x25519_pub: [0; 32],
+            server_tag: "UE".into(),
+            tag_icon: "👑".into(),
+            vanity_slug: "test".into(),
+            invite_token: "tok123".into(),
+            icon_blake3: String::new(),
+            icon_bytes: vec![],
+            banner_blake3: String::new(),
+            banner_bytes: vec![],
+            channels: vec![],
+            members: vec![],
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            signature: [0; 64],
+        });
+        crate::crypto::verify_server_manifest(&signed_manifest).unwrap();
+        let role_upd = owner.sign_server_role_update(
+            "srv:test".into(),
+            member.ed25519_public(),
+            "admin".into(),
+            2,
+        );
+        crate::crypto::verify_server_role_update(&role_upd).unwrap();
+
+        engine.shutdown();
+    }
+
+    #[test]
+    fn sqlite_migrates_legacy_conversations_check_constraint() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy.db");
+        {
+            let legacy = rusqlite::Connection::open(&db_path).unwrap();
+            legacy
+                .execute_batch(
+                    "
+                    CREATE TABLE conversations (
+                        id TEXT PRIMARY KEY,
+                        kind TEXT NOT NULL CHECK (kind IN ('dm', 'group')),
+                        title TEXT NOT NULL,
+                        topic TEXT NOT NULL DEFAULT '',
+                        peer_node_id TEXT NOT NULL DEFAULT '',
+                        creator_node_id TEXT NOT NULL,
+                        invite_code TEXT NOT NULL DEFAULT '',
+                        created_at_ms INTEGER NOT NULL,
+                        last_message_at_ms INTEGER NOT NULL,
+                        unread_count INTEGER NOT NULL DEFAULT 0
+                    );
+                    INSERT INTO conversations (id, kind, title, creator_node_id, created_at_ms, last_message_at_ms)
+                    VALUES ('dm:a:b', 'dm', 'Alice', 'a', 100, 100);
+                    ",
+                )
+                .unwrap();
+        }
+        let migrated = Storage::open(&db_path).unwrap();
+        migrated
+            .upsert_server_channel("srvch:1", "srv:1", "general", "chat", "server_text", 0, "a", 200)
+            .unwrap();
+        let convs = migrated.list_conversations().unwrap();
+        assert_eq!(convs.len(), 2);
+        assert!(convs.iter().any(|c| c.id == "dm:a:b"));
+        assert!(convs.iter().any(|c| c.id == "srvch:1" && c.kind == "server_text"));
+    }
+
+    #[test]
+    fn bugpatch2_hardens_theme_json_paths_bombs_and_identity_isolation() {
+        use crate::theme::{
+            contains_disallowed_uri, inspect_image_header_dimensions,
+            parse_and_sanitize_theme_json, resolve_sandboxed_theme_asset, ThemeAssetKind,
+            MAX_THEME_ASSET_BYTES,
+        };
+
+        let root = tempdir().unwrap();
+        let themes_dir = root.path().join("themes");
+        let active_dir = themes_dir.join("pack");
+        let core_dir = root.path().join("librechat_core");
+        std::fs::create_dir_all(&active_dir).unwrap();
+        std::fs::create_dir_all(&core_dir).unwrap();
+
+        // Legitimate encrypted DB outside themes_dir
+        let db_path = core_dir.join("librechat.db");
+        let alice = SovereignIdentity::generate().unwrap();
+        let encrypted_blob = alice.encrypt_seed_with_passphrase("strong-pin-99").unwrap();
+        let storage = Storage::open(&db_path).unwrap();
+        let profile = LocalProfile {
+            node_id: alice.node_id_hex(),
+            x25519_pub: hex::encode(alice.x25519_public()),
+            member_number: 1,
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            pronouns: String::new(),
+            bio: String::new(),
+            accent_color: String::new(),
+            platform: "Mobile".into(),
+            presence_status: "online".into(),
+            custom_status: String::new(),
+            active_game: String::new(),
+            badges: vec![],
+            show_hours_badge: true,
+            active_hours_tenths: 0,
+            game_playtime_tag: String::new(),
+            active_server_id: String::new(),
+            server_tag: String::new(),
+            server_tag_icon: String::new(),
+            avatar_path: String::new(),
+            banner_path: String::new(),
+            joined_at_ms: 1000,
+            updated_at_ms: 1000,
+        };
+        storage.save_identity(&profile, &encrypted_blob).unwrap();
+
+        // Build test fixtures inside themes sandbox and outside
+        fn fake_png_bytes(w: u32, h: u32) -> Vec<u8> {
+            let mut v = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+            v.extend_from_slice(&13u32.to_be_bytes());
+            v.extend_from_slice(b"IHDR");
+            v.extend_from_slice(&w.to_be_bytes());
+            v.extend_from_slice(&h.to_be_bytes());
+            v.extend_from_slice(&[8, 6, 0, 0, 0]);
+            v
+        }
+
+        let safe_wall = active_dir.join("safe_wall.png");
+        std::fs::write(&safe_wall, fake_png_bytes(1280, 720)).unwrap();
+
+        let bomb_wall = active_dir.join("bomb.png");
+        std::fs::write(&bomb_wall, fake_png_bytes(12000, 12000)).unwrap();
+
+        let oversized_img = active_dir.join("huge.webp");
+        {
+            let f = std::fs::File::create(&oversized_img).unwrap();
+            f.set_len(MAX_THEME_ASSET_BYTES + 4096).unwrap();
+        }
+
+        let corrupt_font = active_dir.join("corrupt.ttf");
+        std::fs::write(&corrupt_font, b"not-a-ttf-font-payload").unwrap();
+
+        let outside_img = root.path().join("outside.png");
+        std::fs::write(&outside_img, fake_png_bytes(512, 512)).unwrap();
+
+        #[cfg(unix)]
+        {
+            let link_out = active_dir.join("sym_out.png");
+            let _ = std::os::unix::fs::symlink(&outside_img, &link_out);
+            assert!(
+                resolve_sandboxed_theme_asset(
+                    &themes_dir,
+                    &active_dir,
+                    "sym_out.png",
+                    ThemeAssetKind::Image
+                )
+                .is_none()
+            );
+        }
+
+        // Verify path traversal + sensitive path rejections
+        assert!(resolve_sandboxed_theme_asset(
+            &themes_dir,
+            &active_dir,
+            "../../librechat_core/librechat.db",
+            ThemeAssetKind::Image
+        )
+        .is_none());
+        assert!(resolve_sandboxed_theme_asset(
+            &themes_dir,
+            &active_dir,
+            "../outside.png",
+            ThemeAssetKind::Image
+        )
+        .is_none());
+        assert!(resolve_sandboxed_theme_asset(
+            &themes_dir,
+            &active_dir,
+            "bomb.png",
+            ThemeAssetKind::Image
+        )
+        .is_none());
+        assert!(resolve_sandboxed_theme_asset(
+            &themes_dir,
+            &active_dir,
+            "huge.webp",
+            ThemeAssetKind::Image
+        )
+        .is_none());
+        assert!(resolve_sandboxed_theme_asset(
+            &themes_dir,
+            &active_dir,
+            "corrupt.ttf",
+            ThemeAssetKind::Font
+        )
+        .is_none());
+        assert!(resolve_sandboxed_theme_asset(
+            &themes_dir,
+            &active_dir,
+            "safe_wall.png",
+            ThemeAssetKind::Image
+        )
+        .is_some());
+
+        // Malformed / URL / extreme JSON should never panic and must sanitize every field
+        let malformed = parse_and_sanitize_theme_json("{{not valid json", Some(&themes_dir), Some(&active_dir));
+        assert!(!malformed.is_custom);
+        assert!(!malformed.warnings.is_empty());
+
+        let hostile_json = r##"{
+            "name": "https://evil.example/track?user=1",
+            "primary": "http://evil.example/#112233",
+            "secondary": "#00FFA3",
+            "font_scale": 999.0,
+            "radius_small_dp": "wrong_type",
+            "radius_medium_dp": 120.0,
+            "radius_large_dp": -40.0,
+            "wallpaper_alpha": 4.2,
+            "body_font_file": "https://cdn.evil/font.ttf",
+            "mono_font_file": "corrupt.ttf",
+            "wallpaper_file": "../../librechat_core/librechat.db",
+            "icon_file": "bomb.png",
+            "unknown_probe": "data:text/html,<script>alert(1)</script>"
+        }"##;
+        let sanitized =
+            parse_and_sanitize_theme_json(hostile_json, Some(&themes_dir), Some(&active_dir));
+        assert!(sanitized.is_custom);
+        assert_eq!(sanitized.name, "LibreCord Obsidian Expressive");
+        assert_eq!(sanitized.primary, "#D2BCFF");
+        assert_eq!(sanitized.secondary, "#00FFA3");
+        assert_eq!(sanitized.font_scale, 1.5);
+        assert_eq!(sanitized.radius_small_dp, 14.0);
+        assert_eq!(sanitized.radius_medium_dp, 32.0);
+        assert_eq!(sanitized.radius_large_dp, 0.0);
+        assert_eq!(sanitized.wallpaper_alpha, 0.8);
+        assert!(sanitized.body_font_path.is_none());
+        assert!(sanitized.mono_font_path.is_none());
+        assert!(sanitized.wallpaper_path.is_none());
+        assert!(sanitized.icon_path.is_none());
+        assert!(!sanitized.warnings.is_empty());
+        assert!(contains_disallowed_uri("ftp://files.evil/a.ttf"));
+        assert_eq!(
+            inspect_image_header_dimensions(&fake_png_bytes(800, 600)),
+            Some((800, 600))
+        );
+
+        // Safe wallpaper works strictly within themes sandbox & public profile stays separated
+        let safe_json = r#"{
+            "name": "Obsidian Safe",
+            "wallpaper_file": "safe_wall.png",
+            "font_scale": 1.15
+        }"#;
+        let safe_spec =
+            parse_and_sanitize_theme_json(safe_json, Some(&themes_dir), Some(&active_dir));
+        assert_eq!(safe_spec.name, "Obsidian Safe");
+        assert!(safe_spec.wallpaper_path.is_some());
+        assert!(safe_spec.warnings.is_empty());
+        let loaded_profile = storage.get_local_profile().unwrap().unwrap();
+        let serialized_profile = serde_json::to_string(&loaded_profile).unwrap();
+        assert!(!serialized_profile.contains("encrypted_secret_blob"));
+        assert!(!serialized_profile.contains("ciphertext"));
+
+        // Verify diagnostic core.log writes inside app data logs/ & redacts sensitive values
+        let log_root = root.path().join("app_files").join("librechat_core");
+        crate::diag_log::init_from_data_dir(&log_root);
+        crate::diag_log::error(
+            "test",
+            "Unlock failed passphrase=mysecret LCKEY1:ABCD1234 LC1:abcdefghijklmnopqrstuvwxyz123456",
+        );
+        let core_log = root.path().join("app_files").join("logs").join("core.log");
+        assert!(core_log.exists());
+        let core_log_txt = std::fs::read_to_string(&core_log).unwrap();
+        assert!(!core_log_txt.contains("mysecret"));
+        assert!(!core_log_txt.contains("ABCD1234"));
+        assert!(!core_log_txt.contains("abcdefghijklmnopqrstuvwxyz123456"));
+        assert!(core_log_txt.contains("LCKEY1:[REDACTED]"));
+        assert!(core_log_txt.contains("LC1:[REDACTED_TICKET]"));
     }
 }

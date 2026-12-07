@@ -43,6 +43,11 @@ object LibreChatNative {
         displayName: String,
         pronouns: String,
         bio: String,
+        accentColor: String,
+        badgesJson: String,
+        showHoursBadge: Boolean,
+        gamePlaytimeTag: String,
+        activeServerId: String,
         avatarPath: String,
         bannerPath: String
     ): String
@@ -97,7 +102,7 @@ object LibreChatNative {
     external fun popVoicePcmFrame(outPcm: ShortArray, length: Int): Int
 
     // librecord2: Presence & custom status, sender-only delete, peer blocking
-    external fun setPresenceStatus(status: String, customStatus: String): String
+    external fun setPresenceStatus(status: String, customStatus: String, activeGame: String): String
     external fun deleteOwnMessage(
         conversationId: String,
         messageId: String,
@@ -112,6 +117,49 @@ object LibreChatNative {
     external fun getHideIp(): String
     external fun setHideIp(enabled: Boolean): String
     external fun forwardMessage(sourceMessageId: String, targetConversationId: String): String
+
+    // bugpatch1: Activity pulse, Wrapped stats, P2P Servers, 4-char tags & deep-link invites
+    external fun recordActivityPulse(deltaSeconds: Long): String
+    external fun getWrappedStats(): String
+    external fun createServer(
+        name: String,
+        description: String,
+        serverTag: String,
+        tagIcon: String,
+        vanitySlug: String,
+        iconPath: String,
+        bannerPath: String,
+        extraChannelsJson: String,
+        memberNodeIdsJson: String
+    ): String
+    external fun updateServerMetadata(
+        serverId: String,
+        name: String,
+        description: String,
+        serverTag: String,
+        tagIcon: String,
+        vanitySlug: String,
+        iconPath: String,
+        bannerPath: String
+    ): String
+    external fun createServerChannel(
+        serverId: String,
+        name: String,
+        topic: String,
+        kind: String
+    ): String
+    external fun setServerMemberRole(
+        serverId: String,
+        targetNodeId: String,
+        role: String
+    ): String
+    external fun listServers(): String
+    external fun syncServer(serverId: String): String
+    external fun buildMyInviteUrl(vanitySlug: String): String
+    external fun buildServerInviteUrl(serverId: String): String
+    external fun parseDeepLinkInvite(rawUrl: String): String
+    external fun acceptDeepLinkInvite(rawUrl: String): String
+    external fun validateThemeJson(rawJson: String, allowedThemesDir: String, themeDir: String): String
 
     external fun shutdownCore()
 }

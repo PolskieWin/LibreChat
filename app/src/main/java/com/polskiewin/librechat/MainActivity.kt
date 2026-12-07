@@ -3,6 +3,7 @@ package com.polskiewin.librechat
 import android.Manifest
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
 import android.os.Build
@@ -14,6 +15,11 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,6 +33,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CallEnd
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -39,6 +46,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -46,26 +54,32 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.polskiewin.librechat.model.PeerRecord
 import com.polskiewin.librechat.ui.LibreChatViewModel
+import com.polskiewin.librechat.ui.components.ServerTagPill
 import com.polskiewin.librechat.ui.screens.ChatConversationScreen
 import com.polskiewin.librechat.ui.screens.HomeScreen
 import com.polskiewin.librechat.ui.screens.OnboardingScreen
 import com.polskiewin.librechat.ui.screens.PeerProfileSheet
 import com.polskiewin.librechat.ui.screens.SettingsScreen
 import com.polskiewin.librechat.ui.screens.VoiceCallOverlay
+import com.polskiewin.librechat.ui.screens.WrappedScreen
 import com.polskiewin.librechat.ui.theme.LibreChatPalette
 import com.polskiewin.librechat.ui.theme.LibreChatTheme
 import com.polskiewin.librechat.ui.theme.LibreThemeManager
+import com.polskiewin.librechat.util.GamePresenceDetector
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -76,17 +90,31 @@ class MainActivity : FragmentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         LibreThemeManager.init(applicationContext)
+        dispatchDeepLinkIntent(intent)
 
         setContent {
             val activeThemeSpec by LibreThemeManager.themeSpec.collectAsStateWithLifecycle()
+            LaunchedEffect(activeThemeSpec.sourceLabel, activeThemeSpec.isCustom, activeThemeSpec.name) {
+                withFrameNanos { }
+                LibreThemeManager.markThemeRenderedCleanly(applicationContext)
+            }
             LibreChatTheme(themeSpec = activeThemeSpec) {
                 val ui by viewModel.ui.collectAsStateWithLifecycle()
                 val snackbarHostState = remember { SnackbarHostState() }
                 val uiScope = rememberCoroutineScope()
                 var showCallStage by rememberSaveable { mutableStateOf(false) }
                 var showSettings by remember { mutableStateOf(false) }
+                var showWrapped by remember { mutableStateOf(false) }
                 var inspectedPeerInChat by remember { mutableStateOf<PeerRecord?>(null) }
                 var pendingCallConversation by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+                LaunchedEffect(activeThemeSpec.safeModeRecovered) {
+                    if (activeThemeSpec.safeModeRecovered) {
+                        val msg = LibreThemeManager.lastError.value
+                            ?: "Safe mode active: custom theme reset to default after crash."
+                        snackbarHostState.showSnackbar(msg)
+                    }
+                }
 
                 val audioPermissionLauncher = rememberLauncherForActivityResult(
                     ActivityResultContracts.RequestMultiplePermissions()
@@ -129,11 +157,16 @@ class MainActivity : FragmentActivity() {
                     if (!ui.callState.active) showCallStage = false
                 }
 
-                BackHandler(enabled = showCallStage || showSettings || ui.activeConversationId != null) {
+                BackHandler(
+                    enabled = showCallStage || showWrapped || showSettings ||
+                        ui.activeConversationId != null || ui.activeServerId != null
+                ) {
                     when {
                         showCallStage -> showCallStage = false
+                        showWrapped -> showWrapped = false
                         showSettings -> showSettings = false
                         ui.activeConversationId != null -> viewModel.openConversation(null)
+                        ui.activeServerId != null -> viewModel.selectServer(null)
                     }
                 }
 
@@ -143,9 +176,19 @@ class MainActivity : FragmentActivity() {
                 ) {
                     Box(modifier = Modifier.fillMaxSize()) {
                         val wallpaperPath = activeThemeSpec.wallpaperPath
-                        if (!wallpaperPath.isNullOrBlank()) {
+                        if (!wallpaperPath.isNullOrBlank() &&
+                            LibreThemeManager.isPathInsideThemesSandbox(applicationContext, wallpaperPath)
+                        ) {
+                            val composeContext = LocalContext.current
+                            val wallpaperRequest = remember(wallpaperPath) {
+                                ImageRequest.Builder(composeContext)
+                                    .data(File(wallpaperPath))
+                                    .size(1920, 1920)
+                                    .allowHardware(false)
+                                    .build()
+                            }
                             AsyncImage(
-                                model = File(wallpaperPath),
+                                model = wallpaperRequest,
                                 contentDescription = null,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
@@ -197,6 +240,15 @@ class MainActivity : FragmentActivity() {
                                 )
                             }
 
+                            showWrapped -> {
+                                WrappedScreen(
+                                    localProfile = ui.localProfile,
+                                    stats = ui.wrappedStats,
+                                    onRefresh = viewModel::loadWrappedStats,
+                                    onBack = { showWrapped = false }
+                                )
+                            }
+
                             showSettings -> {
                                 SettingsScreen(
                                     localProfile = ui.localProfile,
@@ -204,6 +256,10 @@ class MainActivity : FragmentActivity() {
                                     hideIp = ui.hideIp,
                                     onToggleHideIp = viewModel::setHideIp,
                                     onUnblockPeer = viewModel::unblockPeer,
+                                    onOpenWrapped = {
+                                        viewModel.loadWrappedStats()
+                                        showWrapped = true
+                                    },
                                     onBack = { showSettings = false },
                                     onShowMessage = { msg ->
                                         uiScope.launch { snackbarHostState.showSnackbar(msg) }
@@ -214,7 +270,17 @@ class MainActivity : FragmentActivity() {
                             else -> {
                                 val activeId = ui.activeConversationId
 
-                                AnimatedContent(targetState = activeId, label = "rootNav") { convId ->
+                                AnimatedContent(
+                                    targetState = activeId,
+                                    transitionSpec = {
+                                        if (activeThemeSpec.reduceAnimations) {
+                                            fadeIn(snap()) togetherWith fadeOut(snap())
+                                        } else {
+                                            fadeIn(tween(180)) togetherWith fadeOut(tween(140))
+                                        }
+                                    },
+                                    label = "rootNav"
+                                ) { convId ->
                                     val conv = ui.conversations.find { it.id == convId }
                                     if (conv != null) {
                                         val peer = ui.peers.find { it.nodeId == conv.peerNodeId }
@@ -281,8 +347,47 @@ class MainActivity : FragmentActivity() {
                                             onRemoveFriend = viewModel::removeFriend,
                                             onCreateGroup = viewModel::createGroup,
                                             onJoinGroup = viewModel::joinGroupByInvite,
+                                            onSelectServer = viewModel::selectServer,
+                                            onOpenServerChannel = { ch ->
+                                                if (ch.kind == "server_voice") {
+                                                    val hasMic = ContextCompat.checkSelfPermission(
+                                                        this@MainActivity,
+                                                        Manifest.permission.RECORD_AUDIO
+                                                    ) == PackageManager.PERMISSION_GRANTED
+                                                    if (hasMic) {
+                                                        viewModel.startVoiceCall(ch.id, "#${ch.name}")
+                                                        showCallStage = true
+                                                    } else {
+                                                        pendingCallConversation = ch.id to "#${ch.name}"
+                                                        val perms = buildList {
+                                                            add(Manifest.permission.RECORD_AUDIO)
+                                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                                                add(Manifest.permission.POST_NOTIFICATIONS)
+                                                            }
+                                                        }.toTypedArray()
+                                                        audioPermissionLauncher.launch(perms)
+                                                    }
+                                                } else {
+                                                    viewModel.openConversation(ch.id)
+                                                }
+                                            },
+                                            onCreateServer = viewModel::createServer,
+                                            onUpdateServer = viewModel::updateServerMetadata,
+                                            onCreateServerChannel = viewModel::createServerChannel,
+                                            onSetServerMemberRole = viewModel::setServerMemberRole,
+                                            onSyncServer = viewModel::syncServer,
+                                            onEquipServerTag = viewModel::equipServerTag,
+                                            onJoinInviteUrl = viewModel::handleIncomingDeepLink,
                                             onUpdateProfile = viewModel::updateProfile,
                                             onSavePresence = viewModel::setPresenceStatus,
+                                            onToggleAutoGamePresence = viewModel::setAutoGamePresence,
+                                            onOpenUsageAccessSettings = {
+                                                GamePresenceDetector.openUsageAccessSettings(this@MainActivity)
+                                            },
+                                            onOpenWrapped = {
+                                                viewModel.loadWrappedStats()
+                                                showWrapped = true
+                                            },
                                             onToggleBlockPeer = { peerId, block ->
                                                 if (block) viewModel.blockPeer(peerId) else viewModel.unblockPeer(peerId)
                                             },
@@ -365,6 +470,48 @@ class MainActivity : FragmentActivity() {
                     }
                 }
 
+                val invitePreview = ui.pendingInvitePreview
+                if (invitePreview != null) {
+                    AlertDialog(
+                        onDismissRequest = viewModel::dismissInvitePreview,
+                        title = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(invitePreview.title.ifBlank { "LibreCord Invite" })
+                                ServerTagPill(
+                                    tag = invitePreview.serverTag,
+                                    icon = invitePreview.tagIcon
+                                )
+                            }
+                        },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = invitePreview.subtitle,
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                                Text(
+                                    text = "NodeId: ${invitePreview.nodeId.take(24)}...",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = LibreChatPalette.MonospaceFont),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            Button(onClick = { viewModel.confirmAcceptInvite(invitePreview.rawInput) }) {
+                                Text(if (invitePreview.kind == "server") "Join Server" else "Connect Peer")
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = viewModel::dismissInvitePreview) {
+                                Text("Cancel")
+                            }
+                        }
+                    )
+                }
+
                 val peerSheet = inspectedPeerInChat?.let { target ->
                     ui.peers.find { it.nodeId == target.nodeId } ?: target
                 }
@@ -384,5 +531,21 @@ class MainActivity : FragmentActivity() {
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        dispatchDeepLinkIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.refreshUsageAccessStatus()
+    }
+
+    private fun dispatchDeepLinkIntent(intent: Intent?) {
+        val data = intent?.takeIf { it.action == Intent.ACTION_VIEW }?.data ?: return
+        viewModel.handleIncomingDeepLink(data.toString())
     }
 }

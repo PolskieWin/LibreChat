@@ -25,6 +25,7 @@ import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.ChatBubble
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.GroupAdd
@@ -72,14 +73,19 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.polskiewin.librechat.model.ChannelCreateSpec
 import com.polskiewin.librechat.model.ConversationSummary
 import com.polskiewin.librechat.model.PeerRecord
+import com.polskiewin.librechat.model.ServerChannelRecord
 import com.polskiewin.librechat.ui.LibreChatUiState
 import com.polskiewin.librechat.ui.components.AddPeerOrGroupSheet
 import com.polskiewin.librechat.ui.components.ExpressivePeerAvatar
+import com.polskiewin.librechat.ui.components.PlatformIndicatorIcon
+import com.polskiewin.librechat.ui.components.ServerTagPill
+import com.polskiewin.librechat.ui.components.formatPresenceLine
 import com.polskiewin.librechat.ui.components.presenceStatusColor
-import com.polskiewin.librechat.ui.components.presenceStatusLabel
 import com.polskiewin.librechat.ui.theme.LibreChatPalette
+import com.polskiewin.librechat.ui.theme.LocalLibreThemeSpec
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -95,15 +101,27 @@ fun HomeScreen(
     onRemoveFriend: (String) -> Unit,
     onCreateGroup: (String, String, List<String>) -> Unit,
     onJoinGroup: (String) -> Unit,
-    onUpdateProfile: (String, String, String, Uri?, Uri?) -> Unit,
-    onSavePresence: (String, String) -> Unit,
+    onSelectServer: (String?) -> Unit,
+    onOpenServerChannel: (ServerChannelRecord) -> Unit,
+    onCreateServer: (String, String, String, String, String, Uri?, Uri?, List<ChannelCreateSpec>, List<String>) -> Unit,
+    onUpdateServer: (String, String, String, String, String, String, Uri?, Uri?) -> Unit,
+    onCreateServerChannel: (String, String, String, String) -> Unit,
+    onSetServerMemberRole: (String, String, String) -> Unit,
+    onSyncServer: (String) -> Unit,
+    onEquipServerTag: (String) -> Unit,
+    onJoinInviteUrl: (String) -> Unit,
+    onUpdateProfile: (String, String, String, String, List<String>, Boolean, String, String, Uri?, Uri?) -> Unit,
+    onSavePresence: (String, String, String) -> Unit,
+    onToggleAutoGamePresence: (Boolean) -> Unit,
+    onOpenUsageAccessSettings: () -> Unit,
+    onOpenWrapped: () -> Unit,
     onToggleBlockPeer: (peerNodeId: String, block: Boolean) -> Unit,
     onExportBackup: (String) -> Unit,
     onClearExportedBackup: () -> Unit,
     onOpenCallStage: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
-    var currentTab by rememberSaveable { mutableIntStateOf(0) } // 0 = Chats, 1 = Friends, 2 = Profile
+    var currentTab by rememberSaveable { mutableIntStateOf(0) } // 0 = Chats, 1 = Servers, 2 = Friends, 3 = Profile
     var searchQuery by remember { mutableStateOf("") }
     var showMeshSheet by remember { mutableStateOf(false) }
     var showSplitMenu by remember { mutableStateOf(false) }
@@ -112,6 +130,13 @@ fun HomeScreen(
     val pendingFriendCount = remember(ui.peers) {
         ui.peers.count { it.friendStatus == "incoming_pending" && !it.isBlocked }
     }
+    val dmAndGroupConvs = remember(ui.conversations) {
+        ui.conversations.filter { it.serverId.isBlank() }
+    }
+    val serverUnreadCount = remember(ui.servers) {
+        ui.servers.sumOf { srv -> srv.channels.sumOf { it.unreadCount } }
+    }
+    val reduceAnim = LocalLibreThemeSpec.current.reduceAnimations
 
     Scaffold(
         modifier = Modifier
@@ -126,7 +151,8 @@ fun HomeScreen(
                     Text(
                         text = when (currentTab) {
                             0 -> "LibreChat"
-                            1 -> "Friends & Mesh"
+                            1 -> "P2P Servers"
+                            2 -> "Friends & Mesh"
                             else -> "Sovereign Profile"
                         },
                         style = MaterialTheme.typography.headlineMediumEmphasized
@@ -137,14 +163,15 @@ fun HomeScreen(
                     val friendsCount = ui.peers.count { it.friendStatus == "friends" && !it.isBlocked }
                     Text(
                         text = when (currentTab) {
-                            0 -> "${ui.conversations.size} encrypted thread" + if (ui.conversations.size == 1) "" else "s"
-                            1 -> "$friendsCount friends · $onlineCount online"
+                            0 -> "${dmAndGroupConvs.size} encrypted thread" + if (dmAndGroupConvs.size == 1) "" else "s"
+                            1 -> "${ui.servers.size} community server" + if (ui.servers.size == 1) "" else "s" + " · zero paywall"
+                            2 -> "$friendsCount friends · $onlineCount online"
                             else -> "@${ui.localProfile?.username ?: "sovereign"}"
                         }
                     )
                 },
                 actions = {
-                    if (currentTab != 2) {
+                    if (currentTab != 3) {
                         Box(modifier = Modifier.padding(end = 8.dp)) {
                             SplitButtonLayout(
                                 leadingButton = {
@@ -211,6 +238,22 @@ fun HomeScreen(
                     icon = {
                         BadgedBox(
                             badge = {
+                                if (serverUnreadCount > 0) {
+                                    Badge { Text(serverUnreadCount.toString()) }
+                                }
+                            }
+                        ) {
+                            Icon(Icons.Rounded.Dns, contentDescription = "Servers")
+                        }
+                    },
+                    label = { Text("Servers") }
+                )
+                ShortNavigationBarItem(
+                    selected = currentTab == 2,
+                    onClick = { currentTab = 2 },
+                    icon = {
+                        BadgedBox(
+                            badge = {
                                 if (pendingFriendCount > 0) {
                                     Badge { Text(pendingFriendCount.toString()) }
                                 }
@@ -222,8 +265,8 @@ fun HomeScreen(
                     label = { Text("Friends") }
                 )
                 ShortNavigationBarItem(
-                    selected = currentTab == 2,
-                    onClick = { currentTab = 2 },
+                    selected = currentTab == 3,
+                    onClick = { currentTab = 3 },
                     icon = { Icon(Icons.Rounded.Person, contentDescription = "Profile") },
                     label = { Text("Profile") }
                 )
@@ -268,19 +311,44 @@ fun HomeScreen(
                 }
             }
 
-            if (currentTab == 2) {
+            if (currentTab == 3) {
                 val prof = ui.localProfile
                 if (prof != null) {
                     ProfileScreen(
                         profile = prof,
+                        servers = ui.servers,
                         endpointTicket = ui.endpointTicket,
+                        myInviteUrl = ui.myInviteUrl,
                         exportedBackup = ui.exportedBackup,
+                        autoGamePresenceEnabled = ui.autoGamePresenceEnabled,
+                        hasUsageStatsAccess = ui.hasUsageStatsAccess,
+                        detectedGameName = ui.detectedGameName,
                         onSaveProfile = onUpdateProfile,
                         onSavePresence = onSavePresence,
+                        onToggleAutoGamePresence = onToggleAutoGamePresence,
+                        onOpenUsageAccessSettings = onOpenUsageAccessSettings,
+                        onOpenWrapped = onOpenWrapped,
                         onExportBackup = onExportBackup,
                         onClearExportedBackup = onClearExportedBackup
                     )
                 }
+            } else if (currentTab == 1) {
+                ServersTabContent(
+                    servers = ui.servers,
+                    peers = ui.peers,
+                    localProfile = ui.localProfile,
+                    selectedServerId = ui.activeServerId,
+                    onSelectServer = onSelectServer,
+                    onOpenChannel = onOpenServerChannel,
+                    onCreateServer = onCreateServer,
+                    onUpdateServer = onUpdateServer,
+                    onCreateChannel = onCreateServerChannel,
+                    onSetMemberRole = onSetServerMemberRole,
+                    onSyncServer = onSyncServer,
+                    onEquipServerTag = onEquipServerTag,
+                    onJoinInviteUrl = onJoinInviteUrl,
+                    onInspectPeer = { p -> inspectedPeer = p }
+                )
             } else {
                 OutlinedTextField(
                     value = searchQuery,
@@ -297,9 +365,9 @@ fun HomeScreen(
                 )
 
                 if (currentTab == 0) {
-                    val filteredConvs = remember(ui.conversations, searchQuery) {
-                        if (searchQuery.isBlank()) ui.conversations
-                        else ui.conversations.filter {
+                    val filteredConvs = remember(dmAndGroupConvs, searchQuery) {
+                        if (searchQuery.isBlank()) dmAndGroupConvs
+                        else dmAndGroupConvs.filter {
                             it.title.contains(searchQuery, ignoreCase = true) ||
                                 it.lastMessagePreview.contains(searchQuery, ignoreCase = true)
                         }
@@ -323,7 +391,8 @@ fun HomeScreen(
                                     conv = conv,
                                     peer = peer,
                                     isTyping = isTyping,
-                                    onClick = { onOpenConversation(conv.id) }
+                                    onClick = { onOpenConversation(conv.id) },
+                                    modifier = if (reduceAnim) Modifier else Modifier.animateItem()
                                 )
                             }
                         }
@@ -457,6 +526,7 @@ private fun ConversationExpressiveCard(
     peer: PeerRecord?,
     isTyping: Boolean,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val timeText = remember(conv.lastMessageAtMs) {
         if (conv.lastMessageAtMs <= 0L) ""
@@ -465,6 +535,7 @@ private fun ConversationExpressiveCard(
 
     Card(
         onClick = onClick,
+        modifier = modifier,
         shape = MaterialTheme.shapes.large,
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainer
@@ -507,13 +578,29 @@ private fun ConversationExpressiveCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = conv.title,
-                        style = MaterialTheme.typography.titleMediumEmphasized,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = conv.title,
+                            style = MaterialTheme.typography.titleMediumEmphasized,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (peer != null) {
+                            ServerTagPill(
+                                tag = peer.serverTag,
+                                icon = peer.serverTagIcon,
+                                accentColorHex = peer.accentColor
+                            )
+                            if (peer.isOnline) {
+                                PlatformIndicatorIcon(platform = peer.platform)
+                            }
+                        }
+                    }
                     Text(
                         text = timeText,
                         style = MaterialTheme.typography.labelSmall,
@@ -645,6 +732,14 @@ private fun PeerExpressiveCard(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
+                    ServerTagPill(
+                        tag = peer.serverTag,
+                        icon = peer.serverTagIcon,
+                        accentColorHex = peer.accentColor
+                    )
+                    if (peer.isOnline) {
+                        PlatformIndicatorIcon(platform = peer.platform)
+                    }
                     if (peer.friendStatus == "outgoing_pending") {
                         Surface(
                             shape = MaterialTheme.shapes.extraSmall,
@@ -664,9 +759,15 @@ private fun PeerExpressiveCard(
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.primary
                 )
-                val statusSub = buildString {
-                    append(if (peer.isBlocked) "Blocked" else presenceStatusLabel(peer.presenceStatus))
-                    if (!peer.isBlocked && peer.customStatus.isNotBlank()) append(" · ${peer.customStatus}")
+                val statusSub = if (peer.isBlocked) {
+                    "Blocked"
+                } else {
+                    formatPresenceLine(
+                        presenceStatus = peer.presenceStatus,
+                        customStatus = peer.customStatus,
+                        activeGame = peer.activeGame,
+                        platform = peer.platform
+                    )
                 }
                 Text(
                     text = statusSub,

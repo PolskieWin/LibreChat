@@ -6,7 +6,7 @@ use jni::{JNIEnv, JavaVM};
 use parking_lot::Mutex;
 use serde::Serialize;
 
-use librechat_core::engine::LibreChatEngine;
+use librechat_core::engine::{ChannelCreateSpec, LibreChatEngine};
 use librechat_core::error::{LibreChatError, Result};
 
 static ENGINE: Mutex<Option<Arc<LibreChatEngine>>> = Mutex::new(None);
@@ -47,7 +47,11 @@ fn err_json(msg: &str) -> String {
 fn result_to_jstring(env: &mut JNIEnv, res: Result<impl Serialize>) -> jstring {
     let text = match res {
         Ok(val) => ok_json(val),
-        Err(err) => err_json(&err.to_string()),
+        Err(err) => {
+            let msg = err.to_string();
+            librechat_core::diag_log::error("jni", &msg);
+            err_json(&msg)
+        }
     };
     env.new_string(text)
         .map(|s| s.into_raw())
@@ -68,6 +72,7 @@ fn jni_guard<T: Serialize, F: FnOnce(&mut JNIEnv) -> Result<T>>(
             } else {
                 "unknown native panic".to_string()
             };
+            librechat_core::diag_log::error("jni-panic", &msg);
             Err(LibreChatError::Network(format!("native panic recovered: {msg}")))
         }
     };
@@ -298,6 +303,11 @@ pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNativ
     display_name: JString,
     pronouns: JString,
     bio: JString,
+    accent_color: JString,
+    badges_json: JString,
+    show_hours_badge: jni::sys::jboolean,
+    game_playtime_tag: JString,
+    active_server_id: JString,
     avatar_path: JString,
     banner_path: JString,
 ) -> jstring {
@@ -306,9 +316,25 @@ pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNativ
         let d = str_arg(env, &display_name)?;
         let pr = str_arg(env, &pronouns)?;
         let b = str_arg(env, &bio)?;
+        let ac = str_arg(env, &accent_color)?;
+        let bj = str_arg(env, &badges_json)?;
+        let badges: Vec<String> = serde_json::from_str(&bj).unwrap_or_default();
+        let gp = str_arg(env, &game_playtime_tag)?;
+        let sid = str_arg(env, &active_server_id)?;
         let av = str_arg(env, &avatar_path)?;
         let bn = str_arg(env, &banner_path)?;
-        eng.update_profile(&d, &pr, &b, &av, &bn)
+        eng.update_profile(
+            &d,
+            &pr,
+            &b,
+            &ac,
+            badges,
+            show_hours_badge != 0,
+            &gp,
+            &sid,
+            &av,
+            &bn,
+        )
     })
 }
 
@@ -659,12 +685,14 @@ pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNativ
     _cls: JClass,
     status: JString,
     custom_status: JString,
+    active_game: JString,
 ) -> jstring {
     jni_guard(&mut env, |env| {
         let eng = get_engine()?;
         let st = str_arg(env, &status)?;
         let cs = str_arg(env, &custom_status)?;
-        eng.set_presence_status(&st, &cs)
+        let ag = str_arg(env, &active_game)?;
+        eng.set_presence_status(&st, &cs, &ag)
     })
 }
 
@@ -789,6 +817,223 @@ pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNativ
         let src = str_arg(env, &source_message_id)?;
         let dst = str_arg(env, &target_conversation_id)?;
         eng.forward_message(&src, &dst)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNative_recordActivityPulse(
+    mut env: JNIEnv,
+    _cls: JClass,
+    delta_seconds: jni::sys::jlong,
+) -> jstring {
+    jni_guard(&mut env, |_| {
+        get_engine()?.record_activity_pulse(delta_seconds.max(0) as u64)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNative_getWrappedStats(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    jni_guard(&mut env, |_| get_engine()?.get_wrapped_stats())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNative_createServer(
+    mut env: JNIEnv,
+    _cls: JClass,
+    name: JString,
+    description: JString,
+    server_tag: JString,
+    tag_icon: JString,
+    vanity_slug: JString,
+    icon_path: JString,
+    banner_path: JString,
+    extra_channels_json: JString,
+    member_node_ids_json: JString,
+) -> jstring {
+    jni_guard(&mut env, |env| {
+        let eng = get_engine()?;
+        let n = str_arg(env, &name)?;
+        let d = str_arg(env, &description)?;
+        let tag = str_arg(env, &server_tag)?;
+        let ticon = str_arg(env, &tag_icon)?;
+        let slug = str_arg(env, &vanity_slug)?;
+        let icon = str_arg(env, &icon_path)?;
+        let banner = str_arg(env, &banner_path)?;
+        let ch_raw = str_arg(env, &extra_channels_json)?;
+        let mb_raw = str_arg(env, &member_node_ids_json)?;
+        let extra_channels: Vec<ChannelCreateSpec> =
+            serde_json::from_str(&ch_raw).unwrap_or_default();
+        let members: Vec<String> = serde_json::from_str(&mb_raw).unwrap_or_default();
+        eng.create_server(&n, &d, &tag, &ticon, &slug, &icon, &banner, extra_channels, members)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNative_updateServerMetadata(
+    mut env: JNIEnv,
+    _cls: JClass,
+    server_id: JString,
+    name: JString,
+    description: JString,
+    server_tag: JString,
+    tag_icon: JString,
+    vanity_slug: JString,
+    icon_path: JString,
+    banner_path: JString,
+) -> jstring {
+    jni_guard(&mut env, |env| {
+        let eng = get_engine()?;
+        let sid = str_arg(env, &server_id)?;
+        let n = str_arg(env, &name)?;
+        let d = str_arg(env, &description)?;
+        let tag = str_arg(env, &server_tag)?;
+        let ticon = str_arg(env, &tag_icon)?;
+        let slug = str_arg(env, &vanity_slug)?;
+        let icon = str_arg(env, &icon_path)?;
+        let banner = str_arg(env, &banner_path)?;
+        eng.update_server_metadata(&sid, &n, &d, &tag, &ticon, &slug, &icon, &banner)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNative_createServerChannel(
+    mut env: JNIEnv,
+    _cls: JClass,
+    server_id: JString,
+    name: JString,
+    topic: JString,
+    kind: JString,
+) -> jstring {
+    jni_guard(&mut env, |env| {
+        let eng = get_engine()?;
+        let sid = str_arg(env, &server_id)?;
+        let n = str_arg(env, &name)?;
+        let t = str_arg(env, &topic)?;
+        let k = str_arg(env, &kind)?;
+        eng.create_server_channel(&sid, &n, &t, &k)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNative_setServerMemberRole(
+    mut env: JNIEnv,
+    _cls: JClass,
+    server_id: JString,
+    target_node_id: JString,
+    role: JString,
+) -> jstring {
+    jni_guard(&mut env, |env| {
+        let eng = get_engine()?;
+        let sid = str_arg(env, &server_id)?;
+        let tid = str_arg(env, &target_node_id)?;
+        let r = str_arg(env, &role)?;
+        eng.set_server_member_role(&sid, &tid, &r)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNative_listServers(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    jni_guard(&mut env, |_| get_engine()?.list_servers())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNative_syncServer(
+    mut env: JNIEnv,
+    _cls: JClass,
+    server_id: JString,
+) -> jstring {
+    jni_guard(&mut env, |env| {
+        let eng = get_engine()?;
+        let sid = str_arg(env, &server_id)?;
+        eng.sync_server(&sid)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNative_buildMyInviteUrl(
+    mut env: JNIEnv,
+    _cls: JClass,
+    vanity_slug: JString,
+) -> jstring {
+    jni_guard(&mut env, |env| {
+        let eng = get_engine()?;
+        let slug = str_arg(env, &vanity_slug)?;
+        eng.build_my_invite_url(&slug)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNative_buildServerInviteUrl(
+    mut env: JNIEnv,
+    _cls: JClass,
+    server_id: JString,
+) -> jstring {
+    jni_guard(&mut env, |env| {
+        let eng = get_engine()?;
+        let sid = str_arg(env, &server_id)?;
+        eng.build_server_invite_url(&sid)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNative_parseDeepLinkInvite(
+    mut env: JNIEnv,
+    _cls: JClass,
+    raw_url: JString,
+) -> jstring {
+    jni_guard(&mut env, |env| {
+        let eng = get_engine()?;
+        let url = str_arg(env, &raw_url)?;
+        eng.parse_deep_link_invite(&url)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNative_acceptDeepLinkInvite(
+    mut env: JNIEnv,
+    _cls: JClass,
+    raw_url: JString,
+) -> jstring {
+    jni_guard(&mut env, |env| {
+        let eng = get_engine()?;
+        let url = str_arg(env, &raw_url)?;
+        eng.accept_deep_link_invite(&url)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNative_validateThemeJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+    raw_json: JString,
+    allowed_themes_dir: JString,
+    theme_dir: JString,
+) -> jstring {
+    jni_guard(&mut env, |env| {
+        let raw = str_arg(env, &raw_json)?;
+        let allowed = str_arg(env, &allowed_themes_dir)?;
+        let tdir = str_arg(env, &theme_dir)?;
+        let allowed_path = if allowed.trim().is_empty() {
+            None
+        } else {
+            Some(std::path::Path::new(&allowed))
+        };
+        let theme_path = if tdir.trim().is_empty() {
+            None
+        } else {
+            Some(std::path::Path::new(&tdir))
+        };
+        Ok(librechat_core::theme::parse_and_sanitize_theme_json(
+            &raw,
+            allowed_path,
+            theme_path,
+        ))
     })
 }
 
