@@ -155,6 +155,42 @@ pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNativ
         }
 
         let eng = LibreChatEngine::initialize(dir, callback)?;
+        let screen_cb: librechat_core::network::ScreenFrameCallback = Arc::new(
+            |codec: &str, width: u32, height: u32, is_keyframe: bool, pts_us: i64, nal_bytes: &[u8]| {
+                let Some(vm) = JVM_CELL.get() else {
+                    return;
+                };
+                let Some(gref) = LISTENER_REF.lock().clone() else {
+                    return;
+                };
+                if let Ok(mut env) = vm.attach_current_thread() {
+                    if let (Ok(jcodec), Ok(jbytes)) = (
+                        env.new_string(codec),
+                        env.byte_array_from_slice(nal_bytes),
+                    ) {
+                        let obj = gref.as_obj();
+                        let jarr_obj = JObject::from(jbytes);
+                        let _ = env.call_method(
+                            obj,
+                            "onScreenShareFrame",
+                            "(Ljava/lang/String;IIZJ[B)V",
+                            &[
+                                JValue::Object(&jcodec),
+                                JValue::Int(width as jni::sys::jint),
+                                JValue::Int(height as jni::sys::jint),
+                                JValue::Bool(if is_keyframe { 1 } else { 0 }),
+                                JValue::Long(pts_us as jni::sys::jlong),
+                                JValue::Object(&jarr_obj),
+                            ],
+                        );
+                    }
+                    if env.exception_check().unwrap_or(false) {
+                        let _ = env.exception_clear();
+                    }
+                }
+            },
+        );
+        eng.set_screen_frame_callback(screen_cb);
         *ENGINE.lock() = Some(Arc::new(eng));
         Ok(true)
     })
@@ -557,6 +593,14 @@ pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNativ
     _cls: JClass,
 ) -> jstring {
     jni_guard(&mut env, |_| Ok(get_engine()?.get_call_state()))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_polskiewin_librechat_nativebridge_LibreChatNative_declineIncomingCall(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    jni_guard(&mut env, |_| Ok(get_engine()?.decline_incoming_call()))
 }
 
 #[no_mangle]

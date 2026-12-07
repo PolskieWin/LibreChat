@@ -7,6 +7,8 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.media.projection.MediaProjectionManager
 import android.os.Binder
 import android.os.Build
@@ -14,6 +16,7 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.polskiewin.librechat.LibreChatApplication
 import com.polskiewin.librechat.MainActivity
+import com.polskiewin.librechat.R
 import com.polskiewin.librechat.nativebridge.LibreChatNative
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -29,6 +32,9 @@ class CallMediaService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var encoder: ScreenShareEncoder? = null
     private var activeConversationId: String = ""
+    private var audioConfigured = false
+    private var savedAudioMode = AudioManager.MODE_NORMAL
+    private var speakerEnabled = true
 
     override fun onBind(intent: Intent?): IBinder = binder
 
@@ -37,10 +43,17 @@ class CallMediaService : Service() {
             ACTION_START_CALL -> {
                 activeConversationId = intent.getStringExtra(EXTRA_CONVERSATION_ID).orEmpty()
                 val title = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank { "Voice Call" }
+                speakerEnabled = intent.getBooleanExtra(EXTRA_SPEAKER_ON, true)
+                configureVoipAudio(enable = true, speakerOn = speakerEnabled)
                 promoteForeground(
                     title = "In call: $title",
                     withScreenShare = false
                 )
+            }
+
+            ACTION_TOGGLE_SPEAKER -> {
+                speakerEnabled = intent.getBooleanExtra(EXTRA_SPEAKER_ON, !speakerEnabled)
+                configureVoipAudio(enable = true, speakerOn = speakerEnabled)
             }
 
             ACTION_START_SCREEN_SHARE -> {
@@ -64,15 +77,21 @@ class CallMediaService : Service() {
                     if (projection != null) {
                         encoder?.stop()
                         val dm = resources.displayMetrics
-                        val targetW = 720
-                        val targetH = ((targetW.toFloat() / dm.widthPixels.coerceAtLeast(1)) * dm.heightPixels)
-                            .toInt()
-                            .coerceIn(720, 1600)
-                            .let { it - (it % 16) }
+                        val dispW = dm.widthPixels.coerceAtLeast(320)
+                        val dispH = dm.heightPixels.coerceAtLeast(320)
+                        val (targetW, targetH) = if (dispW <= dispH) {
+                            val w = 720
+                            val h = ((w.toFloat() / dispW) * dispH).toInt().coerceIn(720, 1280)
+                            w to (h - (h % 16))
+                        } else {
+                            val h = 720
+                            val w = ((h.toFloat() / dispH) * dispW).toInt().coerceIn(720, 1280)
+                            (w - (w % 16)) to h
+                        }
                         val conv = activeConversationId
                         encoder = ScreenShareEncoder(
-                            width = targetW,
-                            height = targetH,
+                            rawWidth = targetW,
+                            rawHeight = targetH,
                             densityDpi = dm.densityDpi,
                             onEncodedFrame = { codec, w, h, keyframe, ptsUs, buf, len ->
                                 LibreChatNative.sendScreenShareFrame(
@@ -87,7 +106,7 @@ class CallMediaService : Service() {
                                 )
                             },
                             onStopped = {
-                                LibreChatNative.setScreenSharingState(false)
+                                stopScreenShareOnly()
                             }
                         ).also {
                             it.start(projection, serviceScope)
@@ -103,11 +122,59 @@ class CallMediaService : Service() {
 
             ACTION_STOP_ALL -> {
                 stopScreenShareOnly()
+                configureVoipAudio(enable = false, speakerOn = false)
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun configureVoipAudio(enable: Boolean, speakerOn: Boolean) {
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        runCatching {
+            if (enable) {
+                if (!audioConfigured) {
+                    savedAudioMode = am.mode
+                    audioConfigured = true
+                }
+                am.mode = AudioManager.MODE_IN_COMMUNICATION
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    if (speakerOn) {
+                        val speaker = am.availableCommunicationDevices
+                            .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                        if (speaker != null) {
+                            am.setCommunicationDevice(speaker)
+                        }
+                    } else {
+                        val earpiece = am.availableCommunicationDevices
+                            .firstOrNull {
+                                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                                    it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                            }
+                        if (earpiece != null) {
+                            am.setCommunicationDevice(earpiece)
+                        } else {
+                            am.clearCommunicationDevice()
+                        }
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    am.isSpeakerphoneOn = speakerOn
+                }
+            } else if (audioConfigured) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    am.clearCommunicationDevice()
+                } else {
+                    @Suppress("DEPRECATION")
+                    am.isSpeakerphoneOn = false
+                }
+                am.mode = savedAudioMode
+                audioConfigured = false
+            }
+        }
     }
 
     fun stopScreenShareOnly() {
@@ -147,7 +214,7 @@ class CallMediaService : Service() {
         return NotificationCompat.Builder(this, LibreChatApplication.CHANNEL_CALLS)
             .setContentTitle("LibreChat P2P")
             .setContentText(content)
-            .setSmallIcon(android.R.drawable.stat_sys_phone_call)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setOngoing(true)
             .setContentIntent(pi)
             .build()
@@ -156,6 +223,7 @@ class CallMediaService : Service() {
     override fun onDestroy() {
         encoder?.stop()
         encoder = null
+        configureVoipAudio(enable = false, speakerOn = false)
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -163,11 +231,13 @@ class CallMediaService : Service() {
     companion object {
         const val NOTIFICATION_ID = 7071
         const val ACTION_START_CALL = "com.polskiewin.librechat.START_CALL"
+        const val ACTION_TOGGLE_SPEAKER = "com.polskiewin.librechat.TOGGLE_SPEAKER"
         const val ACTION_START_SCREEN_SHARE = "com.polskiewin.librechat.START_SCREEN_SHARE"
         const val ACTION_STOP_SCREEN_SHARE = "com.polskiewin.librechat.STOP_SCREEN_SHARE"
         const val ACTION_STOP_ALL = "com.polskiewin.librechat.STOP_ALL"
         const val EXTRA_CONVERSATION_ID = "conversation_id"
         const val EXTRA_TITLE = "title"
+        const val EXTRA_SPEAKER_ON = "speaker_on"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
     }

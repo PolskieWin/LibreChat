@@ -14,15 +14,31 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.CallEnd
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ContainedLoadingIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -46,6 +62,7 @@ import com.polskiewin.librechat.ui.screens.OnboardingScreen
 import com.polskiewin.librechat.ui.screens.PeerProfileSheet
 import com.polskiewin.librechat.ui.screens.SettingsScreen
 import com.polskiewin.librechat.ui.screens.VoiceCallOverlay
+import com.polskiewin.librechat.ui.theme.LibreChatPalette
 import com.polskiewin.librechat.ui.theme.LibreChatTheme
 import com.polskiewin.librechat.ui.theme.LibreThemeManager
 import kotlinx.coroutines.launch
@@ -157,8 +174,10 @@ class MainActivity : FragmentActivity() {
                                 VoiceCallOverlay(
                                     callState = ui.callState,
                                     screenShareDecoder = viewModel.screenShareDecoder,
+                                    isSpeakerOn = ui.isSpeakerOn,
                                     onToggleMute = viewModel::toggleMute,
                                     onToggleDeafen = viewModel::toggleDeafen,
+                                    onToggleSpeaker = viewModel::toggleSpeaker,
                                     onToggleScreenShare = {
                                         if (ui.callState.screenSharing) {
                                             viewModel.stopScreenShare()
@@ -262,6 +281,66 @@ class MainActivity : FragmentActivity() {
                                             onOpenCallStage = { showCallStage = true },
                                             onOpenSettings = { showSettings = true }
                                         )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (ui.isUnlocked && ui.signupResult == null && ui.callState.incomingActive && !ui.callState.active) {
+                            Card(
+                                shape = MaterialTheme.shapes.extraLarge,
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+                                modifier = Modifier
+                                    .align(Alignment.TopCenter)
+                                    .fillMaxWidth()
+                                    .windowInsetsPadding(androidx.compose.foundation.layout.WindowInsets.safeDrawing)
+                                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Text(
+                                        text = "Incoming P2P Voice Call · ${ui.callState.title.ifBlank { "Peer" }}",
+                                        style = MaterialTheme.typography.titleMediumEmphasized,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        Button(
+                                            onClick = {
+                                                val convId = ui.callState.conversationId
+                                                val title = ui.callState.title
+                                                val hasMic = ContextCompat.checkSelfPermission(
+                                                    this@MainActivity,
+                                                    Manifest.permission.RECORD_AUDIO
+                                                ) == PackageManager.PERMISSION_GRANTED
+                                                if (hasMic) {
+                                                    viewModel.startVoiceCall(convId, title)
+                                                    showCallStage = true
+                                                } else {
+                                                    pendingCallConversation = convId to title
+                                                    val perms = buildList {
+                                                        add(Manifest.permission.RECORD_AUDIO)
+                                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                                            add(Manifest.permission.POST_NOTIFICATIONS)
+                                                        }
+                                                    }.toTypedArray()
+                                                    audioPermissionLauncher.launch(perms)
+                                                }
+                                            },
+                                            colors = ButtonDefaults.buttonColors(containerColor = LibreChatPalette.OnlineMint),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Icon(Icons.Rounded.Call, contentDescription = null, tint = androidx.compose.ui.graphics.Color(0xFF032117))
+                                            Text(" Join Call", color = androidx.compose.ui.graphics.Color(0xFF032117))
+                                        }
+                                        OutlinedButton(
+                                            onClick = viewModel::declineIncomingCall,
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Icon(Icons.Rounded.CallEnd, contentDescription = null, tint = LibreChatPalette.LiveCrimson)
+                                            Text(" Decline", color = LibreChatPalette.LiveCrimson)
+                                        }
                                     }
                                 }
                             }

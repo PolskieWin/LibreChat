@@ -11,7 +11,7 @@ use crate::crypto::{now_ms, SovereignIdentity};
 use crate::error::{LibreChatError, Result};
 use crate::network::{
     hex_to_array32, normalize_presence_status, EventCallback, FileOfferPayload, P2pNode,
-    PeerTicket, ReactionPayload,
+    PeerTicket, ReactionPayload, ScreenFrameCallback,
 };
 use crate::storage::{
     canonical_dm_id, BlockedPeerRecord, ConversationSummary, LocalProfile, MessageRecord,
@@ -54,6 +54,7 @@ pub struct LibreChatEngine {
     runtime: Runtime,
     voice: Arc<VoiceEngine>,
     events: EventCallback,
+    screen_frame_cb: RwLock<Option<ScreenFrameCallback>>,
     identity: RwLock<Option<Arc<SovereignIdentity>>>,
     p2p: RwLock<Option<Arc<P2pNode>>>,
 }
@@ -77,9 +78,17 @@ impl LibreChatEngine {
             runtime,
             voice: Arc::new(VoiceEngine::new()),
             events,
+            screen_frame_cb: RwLock::new(None),
             identity: RwLock::new(None),
             p2p: RwLock::new(None),
         })
+    }
+
+    pub fn set_screen_frame_callback(&self, cb: ScreenFrameCallback) {
+        *self.screen_frame_cb.write() = Some(Arc::clone(&cb));
+        if let Some(p2p) = self.p2p.read().clone() {
+            p2p.set_screen_frame_callback(cb);
+        }
     }
 
     pub fn get_boot_state(&self) -> Result<AuthBootState> {
@@ -760,7 +769,7 @@ impl LibreChatEngine {
             &display_body,
             "file",
             Some(&transfer_id),
-            "sent",
+            "sending",
             ts,
             false,
         )?;
@@ -789,7 +798,7 @@ impl LibreChatEngine {
             "file_offer",
             serde_json::to_vec(&offer)?,
             ts,
-            false,
+            true,
         )?;
 
         self.storage
@@ -839,7 +848,15 @@ impl LibreChatEngine {
             .map(|c| c.title)
             .unwrap_or_else(|| "Voice Call".to_string());
 
-        let call_id = Uuid::new_v4().to_string();
+        let prev = self.voice.snapshot();
+        let call_id = if prev.incoming_active
+            && prev.conversation_id == conversation_id
+            && !prev.call_id.is_empty()
+        {
+            prev.call_id
+        } else {
+            Uuid::new_v4().to_string()
+        };
         let st = self.voice.start_call(
             call_id.clone(),
             conversation_id.to_string(),
@@ -926,6 +943,10 @@ impl LibreChatEngine {
         Ok(())
     }
 
+    pub fn decline_incoming_call(&self) -> CallStateSnapshot {
+        self.voice.decline_incoming_call()
+    }
+
     pub fn get_call_state(&self) -> CallStateSnapshot {
         self.voice.snapshot()
     }
@@ -975,20 +996,35 @@ impl LibreChatEngine {
                 timestamp_ms,
             )?;
 
+            let frame = WireFrame::ChatEnvelope(env);
+            let encoded = encode_wire_frame(&frame)?;
+
             let p2p_clone = Arc::clone(p2p);
             let storage_clone = self.storage.clone();
             let events_clone = Arc::clone(&self.events);
             let msg_id_owned = msg_id.to_string();
             let conv_id_owned = conversation_id.to_string();
-            let frame = WireFrame::ChatEnvelope(env);
 
             self.runtime.spawn(async move {
-                let status = match p2p_clone.send_wire_to_peer(&member, &frame).await {
-                    Ok(()) => "sent",
-                    Err(_) => "pending",
-                };
+                let delivered = p2p_clone.send_wire_to_peer(&member, &frame).await.is_ok();
+                if !delivered {
+                    let _ = storage_clone.queue_outbound_frame(
+                        &member,
+                        &msg_id_owned,
+                        &conv_id_owned,
+                        update_db_status,
+                        &encoded,
+                        timestamp_ms,
+                    );
+                }
                 if update_db_status {
-                    let _ = storage_clone.update_message_status(&msg_id_owned, status);
+                    let status = if delivered {
+                        let _ = storage_clone.update_message_status(&msg_id_owned, "sent");
+                        "sent"
+                    } else {
+                        let _ = storage_clone.mark_message_pending_if_sending(&msg_id_owned);
+                        "pending"
+                    };
                     let ev = serde_json::json!({
                         "type": "message_updated",
                         "conversation_id": conv_id_owned,
@@ -1011,13 +1047,19 @@ impl LibreChatEngine {
         let storage = self.storage.clone();
         let voice = Arc::clone(&self.voice);
         let events = Arc::clone(&self.events);
+        let screen_cb = self.screen_frame_cb.read().clone();
         let node = self.runtime.block_on(P2pNode::bind(
             identity,
             storage,
             media_dir,
             voice,
             events,
+            screen_cb,
         ))?;
+        let flush_node = Arc::clone(&node);
+        self.runtime.spawn(async move {
+            flush_node.flush_all_pending_deliveries().await;
+        });
         *self.p2p.write() = Some(node);
         Ok(())
     }

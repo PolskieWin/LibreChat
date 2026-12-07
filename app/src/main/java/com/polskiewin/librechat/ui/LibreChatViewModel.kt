@@ -60,6 +60,7 @@ data class LibreChatUiState(
     val transferSpeeds: Map<String, TransferSpeedState> = emptyMap(),
     val typingPeers: Map<String, Set<String>> = emptyMap(),
     val callState: CallStateSnapshot = CallStateSnapshot(),
+    val isSpeakerOn: Boolean = true,
     val signupResult: SignupResult? = null,
     val exportedBackup: String? = null,
     val busyMessage: String? = null,
@@ -608,6 +609,7 @@ class LibreChatViewModel(application: Application) : AndroidViewModel(applicatio
                 action = CallMediaService.ACTION_START_CALL
                 putExtra(CallMediaService.EXTRA_CONVERSATION_ID, conversationId)
                 putExtra(CallMediaService.EXTRA_TITLE, title)
+                putExtra(CallMediaService.EXTRA_SPEAKER_ON, _ui.value.isSpeakerOn)
             }
             ctx.startForegroundService(svcIntent)
             val res = withContext(Dispatchers.IO) {
@@ -616,8 +618,32 @@ class LibreChatViewModel(application: Application) : AndroidViewModel(applicatio
             if (res.ok && res.data != null) {
                 _ui.update { it.copy(callState = res.data) }
             } else {
+                ctx.startService(Intent(ctx, CallMediaService::class.java).apply {
+                    action = CallMediaService.ACTION_STOP_ALL
+                })
                 _ui.update { it.copy(errorBanner = res.error ?: "Failed to start voice call") }
             }
+        }
+    }
+
+    fun toggleSpeaker() {
+        val next = !_ui.value.isSpeakerOn
+        _ui.update { it.copy(isSpeakerOn = next) }
+        if (_ui.value.callState.active) {
+            val ctx = getApplication<Application>()
+            ctx.startService(Intent(ctx, CallMediaService::class.java).apply {
+                action = CallMediaService.ACTION_TOGGLE_SPEAKER
+                putExtra(CallMediaService.EXTRA_SPEAKER_ON, next)
+            })
+        }
+    }
+
+    fun declineIncomingCall() {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                decodeResponse<CallStateSnapshot>(LibreChatNative.declineIncomingCall())
+            }
+            _ui.update { it.copy(callState = res.data ?: CallStateSnapshot()) }
         }
     }
 
@@ -748,7 +774,7 @@ class LibreChatViewModel(application: Application) : AndroidViewModel(applicatio
                         }
                     }
                 }
-                "peer_updated" -> refreshLists()
+                "peer_updated", "endpoint_ready" -> refreshLists()
                 "typing" -> {
                     val key = "${ev.conversationId}:${ev.senderNodeId}"
                     typingExpiryJobs.remove(key)?.cancel()
@@ -801,24 +827,48 @@ class LibreChatViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 "call_state" -> {
                     if (ev.callState != null) {
+                        val wasRemoteSharing = _ui.value.callState.remoteScreenActive
+                        if (wasRemoteSharing && !ev.callState.remoteScreenActive) {
+                            screenShareDecoder.stop()
+                        }
                         _ui.update { it.copy(callState = ev.callState) }
                     }
                 }
                 "screen_frame" -> {
                     if (ev.nalB64.isNotBlank()) {
-                        val bytes = Base64.decode(ev.nalB64, Base64.DEFAULT)
-                        screenShareDecoder.submitFrame(
-                            codecTag = ev.codec,
-                            width = ev.width,
-                            height = ev.height,
-                            isKeyframe = ev.isKeyframe,
-                            ptsUs = ev.timestampUs,
-                            bytes = bytes
-                        )
+                        withContext(Dispatchers.Default) {
+                            val bytes = Base64.decode(ev.nalB64, Base64.DEFAULT)
+                            screenShareDecoder.submitFrame(
+                                codecTag = ev.codec,
+                                width = ev.width,
+                                height = ev.height,
+                                isKeyframe = ev.isKeyframe,
+                                ptsUs = ev.timestampUs,
+                                bytes = bytes
+                            )
+                        }
                     }
                 }
             }
         }
+    }
+
+    override fun onScreenShareFrame(
+        codec: String,
+        width: Int,
+        height: Int,
+        isKeyframe: Boolean,
+        timestampUs: Long,
+        nalBytes: ByteArray
+    ) {
+        screenShareDecoder.submitFrame(
+            codecTag = codec,
+            width = width,
+            height = height,
+            isKeyframe = isKeyframe,
+            ptsUs = timestampUs,
+            bytes = nalBytes
+        )
     }
 
     override fun onCleared() {

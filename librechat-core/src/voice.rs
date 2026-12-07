@@ -12,7 +12,7 @@ pub const VOICE_SAMPLE_RATE: i32 = 48_000;
 pub const VOICE_FRAME_SAMPLES: usize = 960; // 20 ms at 48 kHz mono
 pub const MAX_OPUS_PACKET_BYTES: usize = 512;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct CallParticipantState {
     pub node_id: String,
     pub display_name: String,
@@ -25,6 +25,10 @@ pub struct CallParticipantState {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CallStateSnapshot {
     pub active: bool,
+    #[serde(default)]
+    pub incoming_active: bool,
+    #[serde(default)]
+    pub local_node_id: String,
     pub call_id: String,
     pub conversation_id: String,
     pub title: String,
@@ -102,20 +106,20 @@ impl SpscPcmRing {
 mod android_audio {
     use super::*;
     use oboe::{
-        AudioInputCallback, AudioInputStreamSafe, AudioOutputCallback, AudioOutputStreamSafe,
-        AudioStream, AudioStreamAsync, AudioStreamBuilder, ContentType, DataCallbackResult, Input,
-        InputPreset, Mono, Output, PerformanceMode, Usage,
+        AudioApi, AudioInputCallback, AudioInputStreamSafe, AudioOutputCallback,
+        AudioOutputStreamSafe, AudioStream, AudioStreamAsync, AudioStreamBuilder, ContentType,
+        DataCallbackResult, Input, InputPreset, Mono, Output, PerformanceMode,
+        SampleRateConversionQuality, Usage,
     };
 
-    pub struct OpusCodecPair {
+    pub struct OpusEncoderWrap {
         encoder: *mut opusic_sys::OpusEncoder,
-        decoder: *mut opusic_sys::OpusDecoder,
     }
 
-    // OpusEncoder and OpusDecoder instances are safe to move across threads while guarded by Mutex.
-    unsafe impl Send for OpusCodecPair {}
+    // OpusEncoder is thread-safe when guarded by a Mutex.
+    unsafe impl Send for OpusEncoderWrap {}
 
-    impl OpusCodecPair {
+    impl OpusEncoderWrap {
         pub fn new() -> Result<Self> {
             let mut enc_err = 0;
             let encoder = unsafe {
@@ -143,19 +147,7 @@ mod android_audio {
                     1i32,
                 );
             }
-
-            let mut dec_err = 0;
-            let decoder = unsafe {
-                opusic_sys::opus_decoder_create(VOICE_SAMPLE_RATE, 1, &mut dec_err)
-            };
-            if decoder.is_null() || dec_err != opusic_sys::OPUS_OK as i32 {
-                unsafe { opusic_sys::opus_encoder_destroy(encoder) };
-                return Err(LibreChatError::Media(format!(
-                    "opus_decoder_create failed: {dec_err}"
-                )));
-            }
-
-            Ok(Self { encoder, decoder })
+            Ok(Self { encoder })
         }
 
         pub fn encode(&mut self, pcm: &[i16]) -> Result<Vec<u8>> {
@@ -177,6 +169,36 @@ mod android_audio {
             }
             out.truncate(len as usize);
             Ok(out)
+        }
+    }
+
+    impl Drop for OpusEncoderWrap {
+        fn drop(&mut self) {
+            if !self.encoder.is_null() {
+                unsafe { opusic_sys::opus_encoder_destroy(self.encoder) };
+            }
+        }
+    }
+
+    pub struct OpusDecoderWrap {
+        decoder: *mut opusic_sys::OpusDecoder,
+    }
+
+    // OpusDecoder is thread-safe when guarded by a Mutex.
+    unsafe impl Send for OpusDecoderWrap {}
+
+    impl OpusDecoderWrap {
+        pub fn new() -> Result<Self> {
+            let mut dec_err = 0;
+            let decoder = unsafe {
+                opusic_sys::opus_decoder_create(VOICE_SAMPLE_RATE, 1, &mut dec_err)
+            };
+            if decoder.is_null() || dec_err != opusic_sys::OPUS_OK as i32 {
+                return Err(LibreChatError::Media(format!(
+                    "opus_decoder_create failed: {dec_err}"
+                )));
+            }
+            Ok(Self { decoder })
         }
 
         pub fn decode(&mut self, opus_packet: &[u8], out_pcm: &mut [i16]) -> Result<usize> {
@@ -200,15 +222,10 @@ mod android_audio {
         }
     }
 
-    impl Drop for OpusCodecPair {
+    impl Drop for OpusDecoderWrap {
         fn drop(&mut self) {
-            unsafe {
-                if !self.encoder.is_null() {
-                    opusic_sys::opus_encoder_destroy(self.encoder);
-                }
-                if !self.decoder.is_null() {
-                    opusic_sys::opus_decoder_destroy(self.decoder);
-                }
+            if !self.decoder.is_null() {
+                unsafe { opusic_sys::opus_decoder_destroy(self.decoder) };
             }
         }
     }
@@ -273,6 +290,55 @@ mod android_audio {
         }
     }
 
+    fn open_input_stream(
+        capture_ring: Arc<SpscPcmRing>,
+        muted: Arc<AtomicBool>,
+        rms_bits: Arc<AtomicU32>,
+        perf: PerformanceMode,
+        api: AudioApi,
+    ) -> std::result::Result<AudioStreamAsync<Input, CaptureCallback>, oboe::Error> {
+        AudioStreamBuilder::default()
+            .set_input()
+            .set_mono()
+            .set_i16()
+            .set_sample_rate(VOICE_SAMPLE_RATE)
+            .set_sample_rate_conversion_quality(SampleRateConversionQuality::Medium)
+            .set_performance_mode(perf)
+            .set_audio_api(api)
+            .set_shared()
+            .set_input_preset(InputPreset::VoiceCommunication)
+            .set_callback(CaptureCallback {
+                ring: capture_ring,
+                muted,
+                rms_bits,
+            })
+            .open_stream()
+    }
+
+    fn open_output_stream(
+        playout_ring: Arc<SpscPcmRing>,
+        deafened: Arc<AtomicBool>,
+        perf: PerformanceMode,
+        api: AudioApi,
+    ) -> std::result::Result<AudioStreamAsync<Output, PlayoutCallback>, oboe::Error> {
+        AudioStreamBuilder::default()
+            .set_output()
+            .set_mono()
+            .set_i16()
+            .set_sample_rate(VOICE_SAMPLE_RATE)
+            .set_sample_rate_conversion_quality(SampleRateConversionQuality::Medium)
+            .set_performance_mode(perf)
+            .set_audio_api(api)
+            .set_shared()
+            .set_usage(Usage::VoiceCommunication)
+            .set_content_type(ContentType::Speech)
+            .set_callback(PlayoutCallback {
+                ring: playout_ring,
+                deafened,
+            })
+            .open_stream()
+    }
+
     pub struct OboeStreams {
         input: Option<AudioStreamAsync<Input, CaptureCallback>>,
         output: Option<AudioStreamAsync<Output, PlayoutCallback>>,
@@ -286,42 +352,68 @@ mod android_audio {
             deafened: Arc<AtomicBool>,
             rms_bits: Arc<AtomicU32>,
         ) -> Result<Self> {
-            let mut input = AudioStreamBuilder::default()
-                .set_input()
-                .set_mono()
-                .set_i16()
-                .set_sample_rate(VOICE_SAMPLE_RATE)
-                .set_frames_per_callback(VOICE_FRAME_SAMPLES as i32)
-                .set_performance_mode(PerformanceMode::LowLatency)
-                .set_shared()
-                .set_input_preset(InputPreset::VoiceCommunication)
-                .set_callback(CaptureCallback {
-                    ring: capture_ring,
+            // Try AAudio/Unspecified LowLatency first; fall back to PerformanceMode::None and OpenSLES on vendor HAL quirks.
+            let mut input = open_input_stream(
+                capture_ring.clone(),
+                muted.clone(),
+                rms_bits.clone(),
+                PerformanceMode::LowLatency,
+                AudioApi::Unspecified,
+            )
+            .or_else(|_| {
+                open_input_stream(
+                    capture_ring.clone(),
+                    muted.clone(),
+                    rms_bits.clone(),
+                    PerformanceMode::None,
+                    AudioApi::Unspecified,
+                )
+            })
+            .or_else(|_| {
+                open_input_stream(
+                    capture_ring,
                     muted,
                     rms_bits,
-                })
-                .open_stream()
-                .map_err(|e| LibreChatError::Media(format!("oboe input open failed: {e:?}")))?;
+                    PerformanceMode::None,
+                    AudioApi::OpenSLES,
+                )
+            })
+            .map_err(|e| LibreChatError::Media(format!("oboe input open failed: {e:?}")))?;
 
-            let mut output = AudioStreamBuilder::default()
-                .set_output()
-                .set_mono()
-                .set_i16()
-                .set_sample_rate(VOICE_SAMPLE_RATE)
-                .set_frames_per_callback(VOICE_FRAME_SAMPLES as i32)
-                .set_performance_mode(PerformanceMode::LowLatency)
-                .set_shared()
-                .set_usage(Usage::VoiceCommunication)
-                .set_content_type(ContentType::Speech)
-                .set_callback(PlayoutCallback {
-                    ring: playout_ring,
+            let mut output = open_output_stream(
+                playout_ring.clone(),
+                deafened.clone(),
+                PerformanceMode::LowLatency,
+                AudioApi::Unspecified,
+            )
+            .or_else(|_| {
+                open_output_stream(
+                    playout_ring.clone(),
+                    deafened.clone(),
+                    PerformanceMode::None,
+                    AudioApi::Unspecified,
+                )
+            })
+            .or_else(|_| {
+                open_output_stream(
+                    playout_ring,
                     deafened,
-                })
-                .open_stream()
-                .map_err(|e| LibreChatError::Media(format!("oboe output open failed: {e:?}")))?;
+                    PerformanceMode::None,
+                    AudioApi::OpenSLES,
+                )
+            })
+            .map_err(|e| LibreChatError::Media(format!("oboe output open failed: {e:?}")))?;
 
-            let _ = output.start();
-            let _ = input.start();
+            output
+                .start()
+                .map_err(|e| LibreChatError::Media(format!("oboe output start failed: {e:?}")))?;
+            if let Err(err) = input.start() {
+                let _ = output.stop();
+                let _ = output.close();
+                return Err(LibreChatError::Media(format!(
+                    "oboe input start failed: {err:?}"
+                )));
+            }
 
             Ok(Self {
                 input: Some(input),
@@ -352,8 +444,8 @@ mod android_audio {
 mod android_audio {
     use super::*;
 
-    pub struct OpusCodecPair;
-    impl OpusCodecPair {
+    pub struct OpusEncoderWrap;
+    impl OpusEncoderWrap {
         pub fn new() -> Result<Self> {
             Ok(Self)
         }
@@ -363,6 +455,13 @@ mod android_audio {
                 out.extend_from_slice(&s.to_le_bytes());
             }
             Ok(out)
+        }
+    }
+
+    pub struct OpusDecoderWrap;
+    impl OpusDecoderWrap {
+        pub fn new() -> Result<Self> {
+            Ok(Self)
         }
         pub fn decode(&mut self, opus_packet: &[u8], out_pcm: &mut [i16]) -> Result<usize> {
             let n = (opus_packet.len() / 2).min(out_pcm.len());
@@ -395,7 +494,8 @@ pub struct VoiceEngine {
     muted: Arc<AtomicBool>,
     deafened: Arc<AtomicBool>,
     rms_bits: Arc<AtomicU32>,
-    codec: Mutex<Option<android_audio::OpusCodecPair>>,
+    encoder: Mutex<Option<android_audio::OpusEncoderWrap>>,
+    decoder: Mutex<Option<android_audio::OpusDecoderWrap>>,
     streams: Mutex<Option<android_audio::OboeStreams>>,
     state: RwLock<CallStateSnapshot>,
     participants: RwLock<HashMap<String, CallParticipantState>>,
@@ -409,7 +509,8 @@ impl VoiceEngine {
             muted: Arc::new(AtomicBool::new(false)),
             deafened: Arc::new(AtomicBool::new(false)),
             rms_bits: Arc::new(AtomicU32::new(0f32.to_bits())),
-            codec: Mutex::new(None),
+            encoder: Mutex::new(None),
+            decoder: Mutex::new(None),
             streams: Mutex::new(None),
             state: RwLock::new(CallStateSnapshot::default()),
             participants: RwLock::new(HashMap::new()),
@@ -424,17 +525,22 @@ impl VoiceEngine {
         local_node_id: String,
         local_name: String,
     ) -> Result<CallStateSnapshot> {
-        self.stop_call();
+        if let Some(mut streams) = self.streams.lock().take() {
+            streams.stop_all();
+        }
+        *self.encoder.lock() = None;
+        *self.decoder.lock() = None;
         self.capture_ring.clear();
         self.playout_ring.clear();
         self.muted.store(false, Ordering::Release);
         self.deafened.store(false, Ordering::Release);
         self.rms_bits.store(0f32.to_bits(), Ordering::Release);
 
-        let codec = android_audio::OpusCodecPair::new()?;
-        *self.codec.lock() = Some(codec);
+        let enc = android_audio::OpusEncoderWrap::new()?;
+        let dec = android_audio::OpusDecoderWrap::new()?;
+        *self.encoder.lock() = Some(enc);
+        *self.decoder.lock() = Some(dec);
 
-        // Start Oboe audio I/O streams when permitted; surface clear error if audio permission is denied.
         match android_audio::OboeStreams::start(
             self.capture_ring.clone(),
             self.playout_ring.clone(),
@@ -446,17 +552,21 @@ impl VoiceEngine {
                 *self.streams.lock() = Some(streams);
             }
             Err(err) => {
-                *self.codec.lock() = None;
+                *self.encoder.lock() = None;
+                *self.decoder.lock() = None;
                 return Err(err);
             }
         }
 
+        let same_conv = self.state.read().conversation_id == conversation_id;
         let mut parts = self.participants.write();
-        parts.clear();
+        if !same_conv {
+            parts.clear();
+        }
         parts.insert(
             local_node_id.clone(),
             CallParticipantState {
-                node_id: local_node_id,
+                node_id: local_node_id.clone(),
                 display_name: local_name,
                 muted: false,
                 deafened: false,
@@ -464,19 +574,25 @@ impl VoiceEngine {
                 speaking: false,
             },
         );
+        let any_remote_screen = parts
+            .values()
+            .any(|p| p.node_id != local_node_id && p.screen_sharing);
+        let participants_vec: Vec<CallParticipantState> = parts.values().cloned().collect();
         drop(parts);
 
         let mut st = self.state.write();
         *st = CallStateSnapshot {
             active: true,
+            incoming_active: false,
+            local_node_id,
             call_id,
             conversation_id,
             title,
             muted: false,
             deafened: false,
             screen_sharing: false,
-            remote_screen_active: false,
-            participants: self.participants.read().values().cloned().collect(),
+            remote_screen_active: any_remote_screen,
+            participants: participants_vec,
             started_at_ms: now_ms(),
             mic_level: 0.0,
         };
@@ -487,12 +603,22 @@ impl VoiceEngine {
         if let Some(mut streams) = self.streams.lock().take() {
             streams.stop_all();
         }
-        *self.codec.lock() = None;
+        *self.encoder.lock() = None;
+        *self.decoder.lock() = None;
         self.capture_ring.clear();
         self.playout_ring.clear();
         self.participants.write().clear();
         let mut st = self.state.write();
         *st = CallStateSnapshot::default();
+        st.clone()
+    }
+
+    pub fn decline_incoming_call(&self) -> CallStateSnapshot {
+        let mut st = self.state.write();
+        if !st.active {
+            self.participants.write().clear();
+            *st = CallStateSnapshot::default();
+        }
         st.clone()
     }
 
@@ -525,28 +651,46 @@ impl VoiceEngine {
     }
 
     pub fn set_local_screen_sharing(&self, local_node_id: &str, active: bool) -> CallStateSnapshot {
-        if let Some(me) = self.participants.write().get_mut(local_node_id) {
+        let mut parts = self.participants.write();
+        if let Some(me) = parts.get_mut(local_node_id) {
             me.screen_sharing = active;
         }
+        let any_remote_screen = parts
+            .values()
+            .any(|p| p.node_id != local_node_id && p.screen_sharing);
+        let participants_vec: Vec<CallParticipantState> = parts.values().cloned().collect();
+        drop(parts);
+
         let mut st = self.state.write();
         st.screen_sharing = active;
-        st.participants = self.participants.read().values().cloned().collect();
+        st.remote_screen_active = any_remote_screen;
+        st.participants = participants_vec;
         st.clone()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_remote_participant(
         &self,
         node_id: &str,
         display_name: &str,
+        call_id: &str,
+        conversation_id: &str,
         in_call: bool,
         muted: bool,
         deafened: bool,
-        screen_sharing: bool,
+        screen_sharing: Option<bool>,
         speaking: bool,
-    ) -> CallStateSnapshot {
+    ) -> (CallStateSnapshot, bool) {
+        let local_id = self.state.read().local_node_id.clone();
+        let mut participant_changed = false;
+        let any_remote_screen;
+        let any_remote_left;
+        let participants_vec;
+
         {
             let mut parts = self.participants.write();
             if in_call {
+                let prev = parts.get(node_id).cloned();
                 let entry = parts
                     .entry(node_id.to_string())
                     .or_insert_with(|| CallParticipantState {
@@ -559,28 +703,66 @@ impl VoiceEngine {
                 }
                 entry.muted = muted;
                 entry.deafened = deafened;
-                entry.screen_sharing = screen_sharing;
+                if let Some(ss) = screen_sharing {
+                    entry.screen_sharing = ss;
+                }
                 entry.speaking = speaking;
-            } else {
-                parts.remove(node_id);
+                participant_changed = prev.as_ref() != Some(entry);
+            } else if parts.remove(node_id).is_some() {
+                participant_changed = true;
+            }
+            any_remote_screen = parts
+                .values()
+                .any(|p| p.node_id != local_id && p.screen_sharing);
+            any_remote_left = parts.values().any(|p| p.node_id != local_id);
+            participants_vec = parts.values().cloned().collect();
+        }
+
+        let mut st = self.state.write();
+        let prev_remote_screen = st.remote_screen_active;
+        let prev_incoming = st.incoming_active;
+
+        if !st.active {
+            if in_call {
+                st.incoming_active = true;
+                if !call_id.is_empty() {
+                    st.call_id = call_id.to_string();
+                }
+                if !conversation_id.is_empty() {
+                    st.conversation_id = conversation_id.to_string();
+                }
+                if !display_name.is_empty() {
+                    st.title = display_name.to_string();
+                }
+            } else if !any_remote_left {
+                st.incoming_active = false;
+                st.call_id.clear();
+                st.conversation_id.clear();
+                st.title.clear();
             }
         }
-        let any_remote_screen = self
-            .participants
-            .read()
-            .values()
-            .any(|p| p.node_id != node_id && p.screen_sharing || (p.node_id == node_id && p.screen_sharing));
-        let mut st = self.state.write();
+
         st.remote_screen_active = any_remote_screen;
-        st.participants = self.participants.read().values().cloned().collect();
+        st.participants = participants_vec;
         st.mic_level = f32::from_bits(self.rms_bits.load(Ordering::Relaxed));
-        st.clone()
+        let changed = participant_changed
+            || prev_remote_screen != st.remote_screen_active
+            || prev_incoming != st.incoming_active;
+        (st.clone(), changed)
     }
 
-    pub fn mark_remote_screen_active(&self, active: bool) -> CallStateSnapshot {
+    pub fn mark_remote_screen_active(&self, sender_node_id: &str, active: bool) -> (CallStateSnapshot, bool) {
         let mut st = self.state.write();
+        if !st.local_node_id.is_empty() && st.local_node_id == sender_node_id {
+            return (st.clone(), false);
+        }
+        let changed = st.remote_screen_active != active;
+        if let Some(p) = self.participants.write().get_mut(sender_node_id) {
+            p.screen_sharing = active;
+        }
         st.remote_screen_active = active;
-        st.clone()
+        st.participants = self.participants.read().values().cloned().collect();
+        (st.clone(), changed)
     }
 
     pub fn poll_encoded_tx_frame(&self) -> Option<Vec<u8>> {
@@ -596,9 +778,9 @@ impl VoiceEngine {
         if read < VOICE_FRAME_SAMPLES {
             return None;
         }
-        let mut codec_guard = self.codec.lock();
-        let codec = codec_guard.as_mut()?;
-        codec.encode(&pcm).ok()
+        let mut enc_guard = self.encoder.lock();
+        let encoder = enc_guard.as_mut()?;
+        encoder.encode(&pcm).ok()
     }
 
     pub fn push_remote_opus_frame(&self, opus_packet: &[u8]) {
@@ -607,15 +789,19 @@ impl VoiceEngine {
         }
         let mut pcm = [0i16; VOICE_FRAME_SAMPLES];
         let decoded_samples = {
-            let mut codec_guard = self.codec.lock();
-            match codec_guard.as_mut() {
-                Some(codec) => match codec.decode(opus_packet, &mut pcm) {
+            let mut dec_guard = self.decoder.lock();
+            match dec_guard.as_mut() {
+                Some(decoder) => match decoder.decode(opus_packet, &mut pcm) {
                     Ok(n) => n,
                     Err(_) => return,
                 },
                 None => return,
             }
         };
+        // Keep jitter buffer bounded to <= 200ms so latency stays tight on mobile networks.
+        if self.playout_ring.available() > VOICE_FRAME_SAMPLES * 10 {
+            self.playout_ring.clear();
+        }
         self.playout_ring.push_slice(&pcm[..decoded_samples]);
     }
 

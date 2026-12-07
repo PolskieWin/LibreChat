@@ -117,6 +117,8 @@ data class SignupResult(
 @Serializable
 data class CallStateSnapshot(
     @SerialName("active") val active: Boolean = false,
+    @SerialName("incoming_active") val incomingActive: Boolean = false,
+    @SerialName("local_node_id") val localNodeId: String = "",
     @SerialName("call_id") val callId: String = "",
     @SerialName("conversation_id") val conversationId: String = "",
     @SerialName("title") val title: String = "",

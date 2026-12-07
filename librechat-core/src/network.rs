@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use bytes::Bytes;
@@ -9,7 +10,7 @@ use iroh::endpoint::{presets, Connection};
 use iroh::{Endpoint, EndpointAddr, EndpointId, PublicKey};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{mpsc, Mutex as AsyncMutex};
 
 use crate::crypto::{
     now_ms, verify_delete_message, verify_envelope_signature, verify_presence_heartbeat,
@@ -33,6 +34,7 @@ const TICKET_PREFIX: &str = "LC1:";
 const PRESENCE_TIMEOUT_MS: i64 = 15_000;
 
 pub type EventCallback = Arc<dyn Fn(String) + Send + Sync>;
+pub type ScreenFrameCallback = Arc<dyn Fn(&str, u32, u32, bool, i64, &[u8]) + Send + Sync>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerTicket {
@@ -82,6 +84,12 @@ struct CoreEventDto<'a> {
     status: &'a str,
 }
 
+struct ScreenTxJob {
+    conversation_id: String,
+    is_keyframe: bool,
+    encoded: Vec<u8>,
+}
+
 pub struct P2pNode {
     endpoint: Endpoint,
     runtime: tokio::runtime::Handle,
@@ -90,11 +98,14 @@ pub struct P2pNode {
     media_dir: PathBuf,
     voice: Arc<VoiceEngine>,
     events: EventCallback,
+    screen_frames: Arc<RwLock<Option<ScreenFrameCallback>>>,
     connections: Arc<RwLock<HashMap<String, Connection>>>,
     peer_addrs: Arc<RwLock<HashMap<String, EndpointAddr>>>,
     blocked_peers: Arc<RwLock<HashSet<String>>>,
     peer_heartbeats: Arc<RwLock<HashMap<String, i64>>>,
+    remote_screen_seqs: Arc<RwLock<HashMap<(String, String), u64>>>,
     connect_lock: Arc<AsyncMutex<()>>,
+    screen_tx: mpsc::Sender<ScreenTxJob>,
     running: Arc<AtomicBool>,
     voice_seq: AtomicU32,
     screen_seq: AtomicU64,
@@ -107,6 +118,7 @@ impl P2pNode {
         media_dir: PathBuf,
         voice: Arc<VoiceEngine>,
         events: EventCallback,
+        screen_frames: Option<ScreenFrameCallback>,
     ) -> Result<Arc<Self>> {
         let endpoint = Endpoint::builder(presets::N0)
             .secret_key(identity.iroh_secret_key())
@@ -115,11 +127,16 @@ impl P2pNode {
             .await
             .map_err(|e| LibreChatError::Network(format!("iroh bind failed: {e}")))?;
 
+        // Give iroh a brief window to discover its home relay before initial tickets are read.
+        let _ = tokio::time::timeout(Duration::from_millis(1200), endpoint.online()).await;
+
         let blocked: HashSet<String> = storage
             .list_blocked_node_ids()
             .unwrap_or_default()
             .into_iter()
             .collect();
+
+        let (screen_tx, screen_rx) = mpsc::channel::<ScreenTxJob>(6);
 
         let node = Arc::new(Self {
             endpoint,
@@ -129,11 +146,14 @@ impl P2pNode {
             media_dir,
             voice,
             events,
+            screen_frames: Arc::new(RwLock::new(screen_frames)),
             connections: Arc::new(RwLock::new(HashMap::new())),
             peer_addrs: Arc::new(RwLock::new(HashMap::new())),
             blocked_peers: Arc::new(RwLock::new(blocked)),
             peer_heartbeats: Arc::new(RwLock::new(HashMap::new())),
+            remote_screen_seqs: Arc::new(RwLock::new(HashMap::new())),
             connect_lock: Arc::new(AsyncMutex::new(())),
+            screen_tx,
             running: Arc::new(AtomicBool::new(true)),
             voice_seq: AtomicU32::new(0),
             screen_seq: AtomicU64::new(0),
@@ -149,12 +169,38 @@ impl P2pNode {
             voice_node.voice_tx_loop().await;
         });
 
+        let screen_node = Arc::clone(&node);
+        tokio::spawn(async move {
+            screen_node.screen_tx_loop(screen_rx).await;
+        });
+
         let presence_node = Arc::clone(&node);
         tokio::spawn(async move {
             presence_node.presence_loop().await;
         });
 
+        let online_node = Arc::clone(&node);
+        tokio::spawn(async move {
+            online_node.endpoint.online().await;
+            online_node.emit_event(CoreEventDto {
+                kind: "endpoint_ready",
+                conversation_id: "",
+                peer_node_id: "",
+                sender_node_id: "",
+                message_id: "",
+                is_typing: false,
+                transfer_id: "",
+                bytes_transferred: 0,
+                total_bytes: 0,
+                status: "online",
+            });
+        });
+
         Ok(node)
+    }
+
+    pub fn set_screen_frame_callback(&self, cb: ScreenFrameCallback) {
+        *self.screen_frames.write() = Some(cb);
     }
 
     pub fn refresh_blocked_cache(&self) {
@@ -260,7 +306,9 @@ impl P2pNode {
             .write()
             .insert(ticket.node_id.clone(), ticket.endpoint_addr.clone());
 
-        if let Ok(conn) = self.ensure_connection(&ticket.node_id).await {
+        if let Ok(Ok(conn)) =
+            tokio::time::timeout(Duration::from_secs(6), self.ensure_connection(&ticket.node_id)).await
+        {
             let _ = self.send_my_profile_over(&conn).await;
             let _ = self.send_presence_over(&conn).await;
         }
@@ -271,7 +319,10 @@ impl P2pNode {
         if self.is_blocked(node_id) {
             return false;
         }
-        self.connections.read().contains_key(node_id)
+        self.connections
+            .read()
+            .get(node_id)
+            .is_some_and(|c| c.close_reason().is_none())
     }
 
     pub async fn broadcast_profile(&self) {
@@ -299,9 +350,28 @@ impl P2pNode {
         if self.is_blocked(peer_node_id) {
             return Err(LibreChatError::Auth("peer is blocked".into()));
         }
-        let conn = self.ensure_connection(peer_node_id).await?;
         let bytes = encode_wire_frame(frame)?;
-        send_framed_bi(&conn, &bytes).await
+        let conn = self.ensure_connection(peer_node_id).await?;
+        match send_framed_bi(&conn, &bytes).await {
+            Ok(()) => Ok(()),
+            Err(first_err) => {
+                // Evict stale connection handle and retry once with a fresh QUIC connection.
+                {
+                    let mut map = self.connections.write();
+                    if map
+                        .get(peer_node_id)
+                        .is_some_and(|c| c.stable_id() == conn.stable_id())
+                    {
+                        map.remove(peer_node_id);
+                    }
+                }
+                if let Ok(fresh) = self.ensure_connection(peer_node_id).await {
+                    send_framed_bi(&fresh, &bytes).await
+                } else {
+                    Err(first_err)
+                }
+            }
+        }
     }
 
     pub async fn send_datagram_to_peer(
@@ -314,10 +384,12 @@ impl P2pNode {
         }
         let conn = {
             let map = self.connections.read();
-            map.get(peer_node_id).cloned()
+            map.get(peer_node_id)
+                .filter(|c| c.close_reason().is_none())
+                .cloned()
         };
         let Some(conn) = conn else {
-            return Ok(());
+            return Err(LibreChatError::Network("no live connection for datagram".into()));
         };
         let bytes = encode_datagram(dgram)?;
         conn.send_datagram(Bytes::from(bytes))
@@ -325,7 +397,24 @@ impl P2pNode {
         Ok(())
     }
 
-    pub async fn broadcast_call_state(&self) {
+    pub async fn send_datagram_or_dial(
+        self: &Arc<Self>,
+        peer_node_id: &str,
+        dgram: &EphemeralDatagram,
+    ) -> Result<()> {
+        if self.send_datagram_to_peer(peer_node_id, dgram).await.is_ok() {
+            return Ok(());
+        }
+        let conn = tokio::time::timeout(Duration::from_secs(4), self.ensure_connection(peer_node_id))
+            .await
+            .map_err(|_| LibreChatError::Network("call peer connect timed out".into()))??;
+        let bytes = encode_datagram(dgram)?;
+        conn.send_datagram(Bytes::from(bytes))
+            .map_err(|e| LibreChatError::Network(format!("datagram send failed: {e}")))?;
+        Ok(())
+    }
+
+    pub async fn broadcast_call_state(self: &Arc<Self>) {
         let st = self.voice.snapshot();
         if !st.active {
             return;
@@ -346,7 +435,11 @@ impl P2pNode {
         };
         for m in members {
             if m != my_id && !self.is_blocked(&m) {
-                let _ = self.send_datagram_to_peer(&m, &dgram).await;
+                let node = Arc::clone(self);
+                let dg = dgram.clone();
+                tokio::spawn(async move {
+                    let _ = node.send_datagram_or_dial(&m, &dg).await;
+                });
             }
         }
     }
@@ -384,7 +477,7 @@ impl P2pNode {
         nal_bytes: Vec<u8>,
     ) -> Result<()> {
         let st = self.voice.snapshot();
-        if !st.active {
+        if !st.active || !st.screen_sharing {
             return Ok(());
         }
         let seq = self.screen_seq.fetch_add(1, Ordering::Relaxed);
@@ -401,20 +494,55 @@ impl P2pNode {
             nal_bytes,
         });
         let encoded = encode_wire_frame(&frame)?;
-        let members = self.storage.list_conversation_members(conversation_id)?;
-        let my_id = self.identity.node_id_hex();
-        for m in members {
-            if m == my_id || self.is_blocked(&m) {
-                continue;
+        let job = ScreenTxJob {
+            conversation_id: conversation_id.to_string(),
+            is_keyframe,
+            encoded,
+        };
+        match self.screen_tx.try_send(job) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(key_job)) if key_job.is_keyframe => {
+                let _ = tokio::time::timeout(Duration::from_millis(40), self.screen_tx.send(key_job)).await;
             }
-            if let Some(conn) = self.connections.read().get(&m).cloned() {
-                let payload = encoded.clone();
-                tokio::spawn(async move {
-                    let _ = send_framed_bi(&conn, &payload).await;
-                });
-            }
+            Err(_) => {}
         }
         Ok(())
+    }
+
+    async fn screen_tx_loop(self: Arc<Self>, mut rx: mpsc::Receiver<ScreenTxJob>) {
+        while self.running.load(Ordering::Acquire) {
+            let Some(job) = rx.recv().await else {
+                break;
+            };
+            let Ok(members) = self.storage.list_conversation_members(&job.conversation_id) else {
+                continue;
+            };
+            let my_id = self.identity.node_id_hex();
+            for m in members {
+                if m == my_id || self.is_blocked(&m) {
+                    continue;
+                }
+                let maybe_conn = self
+                    .connections
+                    .read()
+                    .get(&m)
+                    .filter(|c| c.close_reason().is_none())
+                    .cloned();
+                let conn = match maybe_conn {
+                    Some(c) => c,
+                    None => match tokio::time::timeout(Duration::from_secs(2), self.ensure_connection(&m)).await {
+                        Ok(Ok(c)) => c,
+                        _ => continue,
+                    },
+                };
+                if send_framed_bi(&conn, &job.encoded).await.is_err() {
+                    let mut map = self.connections.write();
+                    if map.get(&m).is_some_and(|c| c.stable_id() == conn.stable_id()) {
+                        map.remove(&m);
+                    }
+                }
+            }
+        }
     }
 
     pub async fn pull_transfer_from_peer(
@@ -443,7 +571,7 @@ impl P2pNode {
             let conn = match self.ensure_connection(&peer_node_id).await {
                 Ok(c) => c,
                 Err(_) => {
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    tokio::time::sleep(Duration::from_secs(2)).await;
                     if !self.running.load(Ordering::Acquire) {
                         return;
                     }
@@ -493,16 +621,27 @@ impl P2pNode {
         }
     }
 
-    async fn ensure_connection(self: &Arc<Self>, peer_node_id: &str) -> Result<Connection> {
+    pub async fn ensure_connection(self: &Arc<Self>, peer_node_id: &str) -> Result<Connection> {
         if self.is_blocked(peer_node_id) {
             return Err(LibreChatError::Auth("peer is blocked".into()));
         }
         if let Some(existing) = self.connections.read().get(peer_node_id).cloned() {
-            return Ok(existing);
+            if existing.close_reason().is_none() {
+                return Ok(existing);
+            }
         }
         let _guard = self.connect_lock.lock().await;
         if let Some(existing) = self.connections.read().get(peer_node_id).cloned() {
-            return Ok(existing);
+            if existing.close_reason().is_none() {
+                return Ok(existing);
+            }
+            let mut map = self.connections.write();
+            if map
+                .get(peer_node_id)
+                .is_some_and(|c| c.stable_id() == existing.stable_id())
+            {
+                map.remove(peer_node_id);
+            }
         }
 
         let addr = if let Some(cached) = self.peer_addrs.read().get(peer_node_id).cloned() {
@@ -535,15 +674,31 @@ impl P2pNode {
         Ok(conn)
     }
 
+    pub async fn flush_all_pending_deliveries(self: &Arc<Self>) {
+        let Ok(targets) = self.storage.list_outbound_frame_targets() else {
+            return;
+        };
+        for target in targets {
+            if self.is_blocked(&target) {
+                continue;
+            }
+            if let Ok(Ok(conn)) =
+                tokio::time::timeout(Duration::from_secs(5), self.ensure_connection(&target)).await
+            {
+                self.flush_pending_deliveries_for_peer(&target, &conn).await;
+            }
+        }
+    }
+
     fn register_connection(self: &Arc<Self>, peer_id_hex: String, conn: Connection) {
         self.connections.write().insert(peer_id_hex.clone(), conn.clone());
         self.peer_heartbeats.write().insert(peer_id_hex.clone(), now_ms());
 
-        let node_for_tombstones = Arc::clone(self);
-        let peer_tomb = peer_id_hex.clone();
-        let conn_tomb = conn.clone();
+        let node_for_flush = Arc::clone(self);
+        let peer_flush = peer_id_hex.clone();
+        let conn_flush = conn.clone();
         tokio::spawn(async move {
-            node_for_tombstones.flush_pending_tombstones(&peer_tomb, &conn_tomb).await;
+            node_for_flush.flush_pending_deliveries_for_peer(&peer_flush, &conn_flush).await;
         });
 
         let node_for_bi = Arc::clone(self);
@@ -560,13 +715,35 @@ impl P2pNode {
         });
     }
 
-    async fn flush_pending_tombstones(&self, peer_id_hex: &str, conn: &Connection) {
-        let Ok(rows) = self.storage.list_outbound_tombstones_for_peer(peer_id_hex) else {
-            return;
-        };
-        for (row_id, blob) in rows {
-            if send_framed_bi(conn, &blob).await.is_ok() {
-                let _ = self.storage.remove_outbound_tombstone(row_id);
+    async fn flush_pending_deliveries_for_peer(&self, peer_id_hex: &str, conn: &Connection) {
+        if let Ok(rows) = self.storage.list_outbound_frames_for_peer(peer_id_hex) {
+            for (row_id, message_id, conversation_id, update_status, blob) in rows {
+                if send_framed_bi(conn, &blob).await.is_ok() {
+                    let _ = self.storage.remove_outbound_frame(row_id);
+                    if update_status {
+                        let _ = self.storage.update_message_status(&message_id, "sent");
+                        self.emit_event(CoreEventDto {
+                            kind: "message_updated",
+                            conversation_id: &conversation_id,
+                            peer_node_id: peer_id_hex,
+                            sender_node_id: "",
+                            message_id: &message_id,
+                            is_typing: false,
+                            transfer_id: "",
+                            bytes_transferred: 0,
+                            total_bytes: 0,
+                            status: "sent",
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Ok(tombstones) = self.storage.list_outbound_tombstones_for_peer(peer_id_hex) {
+            for (row_id, blob) in tombstones {
+                if send_framed_bi(conn, &blob).await.is_ok() {
+                    let _ = self.storage.remove_outbound_tombstone(row_id);
+                }
             }
         }
     }
@@ -623,7 +800,13 @@ impl P2pNode {
                 }
             });
         }
-        self.connections.write().remove(&peer_id_hex);
+        let mut map = self.connections.write();
+        if map
+            .get(&peer_id_hex)
+            .is_some_and(|c| c.stable_id() == conn.stable_id())
+        {
+            map.remove(&peer_id_hex);
+        }
     }
 
     async fn connection_datagram_loop(self: Arc<Self>, peer_id_hex: String, conn: Connection) {
@@ -645,15 +828,42 @@ impl P2pNode {
     }
 
     async fn presence_loop(self: Arc<Self>) {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+        let mut interval = tokio::time::interval(Duration::from_secs(5));
         while self.running.load(Ordering::Acquire) {
             interval.tick().await;
-            let conns: Vec<Connection> = self.connections.read().values().cloned().collect();
+            let conns: Vec<(String, Connection)> = self
+                .connections
+                .read()
+                .iter()
+                .filter(|(_, c)| c.close_reason().is_none())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+
             if let Ok(Some(profile)) = self.storage.get_local_profile() {
                 if profile.presence_status != "offline" {
-                    for conn in conns {
-                        let _ = self.send_presence_over(&conn).await;
+                    for (_, conn) in &conns {
+                        let _ = self.send_presence_over(conn).await;
                     }
+                }
+            }
+
+            for (peer_id, conn) in conns {
+                self.flush_pending_deliveries_for_peer(&peer_id, &conn).await;
+            }
+
+            if let Ok(targets) = self.storage.list_outbound_frame_targets() {
+                for target in targets {
+                    if self.is_blocked(&target) || self.is_peer_online(&target) {
+                        continue;
+                    }
+                    let node = Arc::clone(&self);
+                    tokio::spawn(async move {
+                        if let Ok(Ok(conn)) =
+                            tokio::time::timeout(Duration::from_secs(4), node.ensure_connection(&target)).await
+                        {
+                            node.flush_pending_deliveries_for_peer(&target, &conn).await;
+                        }
+                    });
                 }
             }
 
@@ -698,31 +908,55 @@ impl P2pNode {
     }
 
     async fn voice_tx_loop(self: Arc<Self>) {
-        let mut interval = tokio::time::interval(std::time::Duration::from_millis(20));
+        let mut interval = tokio::time::interval(Duration::from_millis(20));
+        let mut last_dial_ms: HashMap<String, i64> = HashMap::new();
         while self.running.load(Ordering::Acquire) {
             interval.tick().await;
             let st = self.voice.snapshot();
             if !st.active {
                 continue;
             }
-            let Some(opus_frame) = self.voice.poll_encoded_tx_frame() else {
+            let Ok(members) = self.storage.list_conversation_members(&st.conversation_id) else {
                 continue;
             };
-            let seq = self.voice_seq.fetch_add(1, Ordering::Relaxed);
-            let dgram = EphemeralDatagram::VoiceOpus {
-                call_id: st.call_id,
-                conversation_id: st.conversation_id.clone(),
-                sender_node_id: self.identity.ed25519_public(),
-                seq,
-                muted: st.muted,
-                deafened: st.deafened,
-                opus_frame,
-            };
-            if let Ok(members) = self.storage.list_conversation_members(&st.conversation_id) {
-                let my_id = self.identity.node_id_hex();
-                for m in members {
-                    if m != my_id && !self.is_blocked(&m) {
-                        let _ = self.send_datagram_to_peer(&m, &dgram).await;
+            let my_id = self.identity.node_id_hex();
+            let now = now_ms();
+            for m in &members {
+                if m != &my_id && !self.is_blocked(m) && !self.is_peer_online(m) {
+                    let prev = last_dial_ms.get(m).copied().unwrap_or(0);
+                    if now - prev >= 2_000 {
+                        last_dial_ms.insert(m.clone(), now);
+                        let node = Arc::clone(&self);
+                        let peer_id = m.clone();
+                        tokio::spawn(async move {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(4),
+                                node.ensure_connection(&peer_id),
+                            )
+                            .await;
+                        });
+                    }
+                }
+            }
+
+            // Drain up to 4 frames per tick to avoid capture ring backlog under burst jitter.
+            for _ in 0..4 {
+                let Some(opus_frame) = self.voice.poll_encoded_tx_frame() else {
+                    break;
+                };
+                let seq = self.voice_seq.fetch_add(1, Ordering::Relaxed);
+                let dgram = EphemeralDatagram::VoiceOpus {
+                    call_id: st.call_id.clone(),
+                    conversation_id: st.conversation_id.clone(),
+                    sender_node_id: self.identity.ed25519_public(),
+                    seq,
+                    muted: st.muted,
+                    deafened: st.deafened,
+                    opus_frame,
+                };
+                for m in &members {
+                    if m != &my_id && !self.is_blocked(m) {
+                        let _ = self.send_datagram_to_peer(m, &dgram).await;
                     }
                 }
             }
@@ -936,20 +1170,46 @@ impl P2pNode {
                 if hex::encode(pkt.sender_node_id) != peer_id_hex {
                     return None;
                 }
-                let updated = self.voice.mark_remote_screen_active(true);
-                let json_ev = serde_json::json!({
-                    "type": "screen_frame",
-                    "conversation_id": pkt.conversation_id,
-                    "sender_node_id": peer_id_hex,
-                    "codec": pkt.codec,
-                    "width": pkt.width,
-                    "height": pkt.height,
-                    "is_keyframe": pkt.is_keyframe,
-                    "timestamp_us": pkt.timestamp_us,
-                    "nal_b64": B64.encode(&pkt.nal_bytes),
-                });
-                (self.events)(json_ev.to_string());
-                self.emit_call_state(&updated);
+                {
+                    let mut seqs = self.remote_screen_seqs.write();
+                    let key = (peer_id_hex.to_string(), pkt.call_id.clone());
+                    if let Some(&prev_seq) = seqs.get(&key) {
+                        if pkt.seq <= prev_seq && pkt.seq != 0 {
+                            return None;
+                        }
+                    }
+                    seqs.insert(key, pkt.seq);
+                }
+
+                let (updated, changed) = self.voice.mark_remote_screen_active(peer_id_hex, true);
+                if changed {
+                    self.emit_call_state(&updated);
+                }
+
+                let cb = self.screen_frames.read().clone();
+                if let Some(cb) = cb {
+                    cb(
+                        &pkt.codec,
+                        pkt.width,
+                        pkt.height,
+                        pkt.is_keyframe,
+                        pkt.timestamp_us,
+                        &pkt.nal_bytes,
+                    );
+                } else {
+                    let json_ev = serde_json::json!({
+                        "type": "screen_frame",
+                        "conversation_id": pkt.conversation_id,
+                        "sender_node_id": peer_id_hex,
+                        "codec": pkt.codec,
+                        "width": pkt.width,
+                        "height": pkt.height,
+                        "is_keyframe": pkt.is_keyframe,
+                        "timestamp_us": pkt.timestamp_us,
+                        "nal_b64": B64.encode(&pkt.nal_bytes),
+                    });
+                    (self.events)(json_ev.to_string());
+                }
                 None
             }
         }
@@ -1165,6 +1425,8 @@ impl P2pNode {
                 });
             }
             EphemeralDatagram::VoiceOpus {
+                call_id,
+                conversation_id,
                 sender_node_id,
                 muted,
                 deafened,
@@ -1181,21 +1443,27 @@ impl P2pNode {
                     .flatten()
                     .map(|p| p.display_name)
                     .unwrap_or_else(|| peer_id_hex[..8].to_string());
-                let st = self.voice.update_remote_participant(
+                let (st, changed) = self.voice.update_remote_participant(
                     peer_id_hex,
                     &name,
+                    &call_id,
+                    &conversation_id,
                     true,
                     muted,
                     deafened,
-                    false,
+                    None,
                     !muted && !opus_frame.is_empty(),
                 );
                 if !muted && !opus_frame.is_empty() {
                     self.voice.push_remote_opus_frame(&opus_frame);
                 }
-                self.emit_call_state(&st);
+                if changed {
+                    self.emit_call_state(&st);
+                }
             }
             EphemeralDatagram::CallStateSync {
+                call_id,
+                conversation_id,
                 sender_node_id,
                 in_call,
                 muted,
@@ -1213,16 +1481,20 @@ impl P2pNode {
                     .flatten()
                     .map(|p| p.display_name)
                     .unwrap_or_else(|| peer_id_hex[..8].to_string());
-                let st = self.voice.update_remote_participant(
+                let (st, changed) = self.voice.update_remote_participant(
                     peer_id_hex,
                     &name,
+                    &call_id,
+                    &conversation_id,
                     in_call,
                     muted,
                     deafened,
-                    screen_sharing,
+                    Some(screen_sharing),
                     false,
                 );
-                self.emit_call_state(&st);
+                if changed {
+                    self.emit_call_state(&st);
+                }
             }
         }
     }
@@ -1325,16 +1597,22 @@ pub fn normalize_presence_status(raw: &str) -> &'static str {
 }
 
 async fn send_framed_bi(conn: &Connection, bytes: &[u8]) -> Result<()> {
-    let (mut send, _recv) = conn
-        .open_bi()
-        .await
-        .map_err(|e| LibreChatError::Network(format!("open_bi failed: {e}")))?;
-    send.write_all(bytes)
-        .await
-        .map_err(|e| LibreChatError::Network(format!("stream write failed: {e}")))?;
-    send.finish()
-        .map_err(|e| LibreChatError::Network(format!("stream finish failed: {e}")))?;
-    Ok(())
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| LibreChatError::Network(format!("open_bi failed: {e}")))?;
+        send.write_all(bytes)
+            .await
+            .map_err(|e| LibreChatError::Network(format!("stream write failed: {e}")))?;
+        send.finish()
+            .map_err(|e| LibreChatError::Network(format!("stream finish failed: {e}")))?;
+        // Await peer's stream close so persistence/handling is confirmed before marking sent.
+        let _ = recv.read_to_end(MAX_WIRE_FRAME_BYTES).await;
+        Ok::<(), LibreChatError>(())
+    })
+    .await
+    .map_err(|_| LibreChatError::Network("wire delivery timed out".into()))?
 }
 
 fn read_optional_media(path: &str, max_bytes: usize) -> Vec<u8> {

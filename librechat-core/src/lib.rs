@@ -360,4 +360,52 @@ mod tests {
         assert!(unlocked.endpoint_ticket.starts_with("LC1:"));
         engine2.shutdown();
     }
+
+    #[test]
+    fn outbound_frames_queue_and_voice_screen_state_invariants() {
+        let db = Storage::open_in_memory().unwrap();
+        db.queue_outbound_frame("peer-1", "msg-1", "dm:me:peer-1", true, b"frame-blob", 100)
+            .unwrap();
+        let queued = db.list_outbound_frames_for_peer("peer-1").unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].1, "msg-1");
+        assert!(queued[0].3);
+        assert_eq!(db.list_outbound_frame_targets().unwrap(), vec!["peer-1".to_string()]);
+        db.remove_outbound_frame(queued[0].0).unwrap();
+        assert!(db.list_outbound_frames_for_peer("peer-1").unwrap().is_empty());
+
+        // Outgoing unread status protection: opening conv marks delivered msgs read, keeps pending/sending intact.
+        db.ensure_dm_conversation("me", "peer-1", "Peer", 10).unwrap();
+        db.insert_message("m-out", "dm:me:peer-1", "me", None, "hi", "text", None, "sending", 20, false)
+            .unwrap();
+        db.mark_message_pending_if_sending("m-out").unwrap();
+        db.insert_message("m-in", "dm:me:peer-1", "peer-1", None, "hey", "text", None, "delivered", 21, true)
+            .unwrap();
+        db.mark_conversation_read("dm:me:peer-1").unwrap();
+        let msgs = db.list_messages("dm:me:peer-1", "me", 10).unwrap();
+        assert_eq!(msgs[0].status, "pending");
+        assert_eq!(msgs[1].status, "read");
+
+        // VoiceEngine keeps remote_screen_active strictly for remote peers & ignores VoiceOpus screen reset.
+        let voice = crate::voice::VoiceEngine::new();
+        let st = voice
+            .start_call("call-1".into(), "conv-1".into(), "Test".into(), "me".into(), "Me".into())
+            .unwrap();
+        assert!(st.active);
+        let st_local = voice.set_local_screen_sharing("me", true);
+        assert!(st_local.screen_sharing);
+        assert!(!st_local.remote_screen_active);
+
+        let (st_remote_ss, changed_ss) = voice.update_remote_participant(
+            "peer-1", "Peer", "call-1", "conv-1", true, false, false, Some(true), false,
+        );
+        assert!(changed_ss);
+        assert!(st_remote_ss.remote_screen_active);
+
+        let (st_opus, _) = voice.update_remote_participant(
+            "peer-1", "Peer", "call-1", "conv-1", true, false, false, None, true,
+        );
+        assert!(st_opus.remote_screen_active);
+        voice.stop_call();
+    }
 }

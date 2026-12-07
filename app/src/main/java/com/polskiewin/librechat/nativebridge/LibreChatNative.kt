@@ -92,6 +92,7 @@ object LibreChatNative {
         length: Int
     ): String
     external fun getCallState(): String
+    external fun declineIncomingCall(): String
 
     // librecord2: Presence & custom status, sender-only delete, peer blocking
     external fun setPresenceStatus(status: String, customStatus: String): String
@@ -109,4 +110,12 @@ object LibreChatNative {
 
 interface NativeEventListener {
     fun onCoreEvent(eventJson: String)
+    fun onScreenShareFrame(
+        codec: String,
+        width: Int,
+        height: Int,
+        isKeyframe: Boolean,
+        timestampUs: Long,
+        nalBytes: ByteArray
+    )
 }

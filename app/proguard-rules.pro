@@ -1,6 +1,7 @@
 -keep class com.polskiewin.librechat.nativebridge.** { *; }
 -keepclassmembers class * implements com.polskiewin.librechat.nativebridge.NativeEventListener {
     public void onCoreEvent(java.lang.String);
+    public void onScreenShareFrame(java.lang.String, int, int, boolean, long, byte[]);
 }
 -keepclasseswithmembers class * {
     native <methods>;

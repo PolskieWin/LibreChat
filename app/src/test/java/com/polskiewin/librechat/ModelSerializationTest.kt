@@ -25,6 +25,8 @@ class ModelSerializationTest {
               "conversation_id": "dm:a:b",
               "call_state": {
                 "active": true,
+                "incoming_active": false,
+                "local_node_id": "abcd",
                 "call_id": "c-1",
                 "conversation_id": "dm:a:b",
                 "title": "Alice",
@@ -52,6 +54,8 @@ class ModelSerializationTest {
         assertEquals("call_state", ev.type)
         val snap: CallStateSnapshot = ev.callState!!
         assertTrue(snap.active)
+        assertEquals(false, snap.incomingActive)
+        assertEquals("abcd", snap.localNodeId)
         assertTrue(snap.muted)
         assertTrue(snap.screenSharing)
         assertEquals(1, snap.participants.size)

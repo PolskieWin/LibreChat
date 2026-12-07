@@ -220,6 +220,17 @@ impl Storage {
                 UNIQUE(target_node_id, message_id)
             );
 
+            CREATE TABLE IF NOT EXISTS outbound_frames (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                target_node_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                update_status INTEGER NOT NULL DEFAULT 1,
+                payload_blob BLOB NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                UNIQUE(target_node_id, message_id)
+            );
+
             CREATE TABLE IF NOT EXISTS conversations (
                 id TEXT PRIMARY KEY,
                 kind TEXT NOT NULL CHECK (kind IN ('dm', 'group')),
@@ -996,6 +1007,86 @@ impl Storage {
         Ok(())
     }
 
+    pub fn queue_outbound_frame(
+        &self,
+        target_node_id: &str,
+        message_id: &str,
+        conversation_id: &str,
+        update_status: bool,
+        payload_blob: &[u8],
+        created_at_ms: i64,
+    ) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "
+            INSERT OR REPLACE INTO outbound_frames (
+                target_node_id, message_id, conversation_id, update_status, payload_blob, created_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ",
+            params![
+                target_node_id,
+                message_id,
+                conversation_id,
+                if update_status { 1 } else { 0 },
+                payload_blob,
+                created_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_outbound_frames_for_peer(
+        &self,
+        target_node_id: &str,
+    ) -> Result<Vec<(i64, String, String, bool, Vec<u8>)>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "
+            SELECT id, message_id, conversation_id, update_status, payload_blob
+            FROM outbound_frames
+            WHERE target_node_id = ?1
+            ORDER BY created_at_ms ASC
+            ",
+        )?;
+        let rows = stmt.query_map(params![target_node_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)? > 0,
+                r.get::<_, Vec<u8>>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_outbound_frame_targets(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "
+            SELECT DISTINCT target_node_id FROM outbound_frames
+            UNION
+            SELECT DISTINCT target_node_id FROM outbound_tombstones
+            ",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn remove_outbound_frame(&self, row_id: i64) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM outbound_frames WHERE id = ?1", params![row_id])?;
+        Ok(())
+    }
+
     pub fn mark_conversation_read(&self, conversation_id: &str) -> Result<Option<String>> {
         let conn = self.conn.lock();
         conn.execute(
@@ -1003,7 +1094,7 @@ impl Storage {
             params![conversation_id],
         )?;
         conn.execute(
-            "UPDATE messages SET status = 'read' WHERE conversation_id = ?1 AND status != 'read'",
+            "UPDATE messages SET status = 'read' WHERE conversation_id = ?1 AND status = 'delivered'",
             params![conversation_id],
         )?;
         let last_id = conn
@@ -1021,6 +1112,15 @@ impl Storage {
         conn.execute(
             "UPDATE messages SET status = ?2 WHERE id = ?1",
             params![message_id, status],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_message_pending_if_sending(&self, message_id: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE messages SET status = 'pending' WHERE id = ?1 AND status = 'sending'",
+            params![message_id],
         )?;
         Ok(())
     }
